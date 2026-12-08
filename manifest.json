@@ -71,6 +71,15 @@
       "description": "Comma-separated custom field names the agent may never set, change, remove, rename or delete.",
       "required": false,
       "default": ""
+    },
+    "ai_timeout": {
+      "type": "number",
+      "title": "AI Request Timeout (seconds)",
+      "description": "Optional. How long document_ai_suggestions and document_chat may take, 1 to 3600 seconds (default 300). Other requests keep their 30-second limit.",
+      "required": false,
+      "default": 300,
+      "min": 1,
+      "max": 3600
     }
   },
   "server": {
@@ -88,7 +97,8 @@
         "PAPERLESS_MCP_POLICY_METADATA_TAGS": "${user_config.policy_metadata_tags}",
         "PAPERLESS_MCP_POLICY_RESTRICTED_TAGS": "${user_config.policy_restricted_tags}",
         "PAPERLESS_MCP_POLICY_PROTECTED_TAGS": "${user_config.policy_protected_tags}",
-        "PAPERLESS_MCP_POLICY_PROTECTED_CUSTOM_FIELDS": "${user_config.policy_protected_custom_fields}"
+        "PAPERLESS_MCP_POLICY_PROTECTED_CUSTOM_FIELDS": "${user_config.policy_protected_custom_fields}",
+        "PAPERLESS_MCP_AI_TIMEOUT": "${user_config.ai_timeout}"
       },
       "platform_overrides": {
         "win32": {

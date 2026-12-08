@@ -8,13 +8,20 @@ import (
 	"testing"
 )
 
+func TestAPIVersion(t *testing.T) {
+	// paperless-ngx 3.5.0 is the minimum supported server; it serves API v10.
+	if apiVersion != "10" {
+		t.Errorf("apiVersion = %q, want 10", apiVersion)
+	}
+}
+
 func TestClientAuthAndVersionHeaders(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if got := r.Header.Get("Authorization"); got != "Token test-token" {
 			t.Errorf("Authorization = %q, want %q", got, "Token test-token")
 		}
-		if got := r.Header.Get("Accept"); got != "application/json; version=9" {
-			t.Errorf("Accept = %q, want %q", got, "application/json; version=9")
+		if want := "application/json; version=" + apiVersion; r.Header.Get("Accept") != want {
+			t.Errorf("Accept = %q, want %q", r.Header.Get("Accept"), want)
 		}
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte(`{}`))
@@ -130,3 +137,17 @@ func TestClientBaseURLTrailingSlash(t *testing.T) {
 		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusOK)
 	}
 }
+
+// WithTransport must cover the long-request client too, or AI requests would
+// bypass the policy filter.
+func TestWithTransportCoversBothClients(t *testing.T) {
+	rt := roundTripperFunc(func(*http.Request) (*http.Response, error) { return nil, nil })
+	c := NewClient("http://paperless.invalid", "token", WithTransport(rt))
+	if c.httpClient.Transport == nil || c.longHTTPClient.Transport == nil {
+		t.Fatalf("transport not installed on both clients: httpClient=%v longHTTPClient=%v", c.httpClient.Transport, c.longHTTPClient.Transport)
+	}
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

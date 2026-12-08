@@ -33,7 +33,7 @@ func registerCorrespondentTools(srv *server.MCPServer, client *Client) {
 		mcp.NewTool("correspondent_create",
 			mcp.WithDescription("Create a new correspondent."),
 			mcp.WithString("name", mcp.Description("Correspondent name"), mcp.Required()),
-			withNumber("matching_algorithm", mcp.Description("Matching algorithm: 1=Any, 2=All, 3=Exact, 4=Regex, 5=Fuzzy, 6=Auto (default: 6)")),
+			withMatchingAlgorithm(", default auto"),
 			mcp.WithString("match", mcp.Description("Match pattern")),
 			mcp.WithBoolean("is_insensitive", mcp.Description("Case-insensitive matching")),
 		),
@@ -42,12 +42,13 @@ func registerCorrespondentTools(srv *server.MCPServer, client *Client) {
 
 	srv.AddTool(
 		mcp.NewTool("correspondent_update",
-			mcp.WithDescription("Update a correspondent."),
+			mcp.WithDescription("Update a correspondent; only the fields given change. "+clearHint+"."),
 			withNumber("id", mcp.Description("Correspondent ID"), mcp.Required()),
 			mcp.WithString("name", mcp.Description("Correspondent name")),
-			withNumber("matching_algorithm", mcp.Description("Auto-matching algorithm")),
-			mcp.WithString("match", mcp.Description("Match pattern")),
+			withMatchingAlgorithm(""),
+			mcp.WithString("match", mcp.Description(matchUpdateDesc)),
 			mcp.WithBoolean("is_insensitive", mcp.Description("Case-insensitive matching")),
+			withClear("match"),
 		),
 		handleCorrespondentUpdate(client),
 	)
@@ -64,13 +65,15 @@ func registerCorrespondentTools(srv *server.MCPServer, client *Client) {
 func handleCorrespondentList(client *Client) server.ToolHandlerFunc {
 	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		params := url.Values{}
-		addPaginationParams(params, request)
+		if errRes := addPaginationParams(params, request); errRes != nil {
+			return errRes, nil
+		}
 		addStringParam(params, request, "name", "name__icontains")
 		addStringParam(params, request, "ordering", "ordering")
 
 		path := "/api/correspondents/"
 		resp, err := client.Get(ctx, path, params)
-		return doRequestJSON(resp, err, "GET", path, stripAllIDs)
+		return doRequest(resp, err, "GET", path)
 	}
 }
 
@@ -81,17 +84,17 @@ func handleCorrespondentCreate(client *Client) server.ToolHandlerFunc {
 			return errRes, nil
 		}
 
-		body := map[string]any{"name": name, "matching_algorithm": 6}
+		body := map[string]any{"name": name, "matching_algorithm": matchAuto}
 		args := request.GetArguments()
 
 		if v := request.GetString("match", ""); v != "" {
 			body["match"] = v
 		}
-		if _, ok := args["matching_algorithm"]; ok {
-			body["matching_algorithm"] = int(request.GetFloat("matching_algorithm", 6))
+		if errRes := setMatchingAlgorithm(body, args); errRes != nil {
+			return errRes, nil
 		}
-		if _, ok := args["is_insensitive"]; ok {
-			body["is_insensitive"] = request.GetBool("is_insensitive", false)
+		if errRes := setOptionalBool(body, request, "is_insensitive"); errRes != nil {
+			return errRes, nil
 		}
 
 		path := "/api/correspondents/"
@@ -116,15 +119,18 @@ func handleCorrespondentUpdate(client *Client) server.ToolHandlerFunc {
 		if v := request.GetString("match", ""); v != "" {
 			body["match"] = v
 		}
-		if _, ok := args["matching_algorithm"]; ok {
-			body["matching_algorithm"] = int(request.GetFloat("matching_algorithm", 0))
+		if errRes := setMatchingAlgorithm(body, args); errRes != nil {
+			return errRes, nil
 		}
-		if _, ok := args["is_insensitive"]; ok {
-			body["is_insensitive"] = request.GetBool("is_insensitive", false)
+		if errRes := setOptionalBool(body, request, "is_insensitive"); errRes != nil {
+			return errRes, nil
+		}
+		if errRes := applyClearBlank(body, request, []string{"match"}, []string{"match"}); errRes != nil {
+			return errRes, nil
 		}
 
 		if len(body) == 0 {
-			return errResult("no fields to update"), nil
+			return errResult("no fields to update; " + clearHint), nil
 		}
 
 		path := fmt.Sprintf("/api/correspondents/%d/", id)

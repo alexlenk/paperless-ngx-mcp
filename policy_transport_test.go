@@ -830,12 +830,22 @@ func TestPolicyMultiDocumentRules(t *testing.T) {
 		{"bulk_download full", "/api/documents/bulk_download/", map[string]any{"documents": []int{1}}, ""},
 		{"bulk_download mixed", "/api/documents/bulk_download/", map[string]any{"documents": []int{1, 2}}, "document 2 (tier: metadata)"},
 		{"bulk_download trashed", "/api/documents/bulk_download/", map[string]any{"documents": []int{3}}, "document 3 (tier: metadata)"},
-		{"bulk_download all", "/api/documents/bulk_download/", map[string]any{"all": true, "filters": map[string]any{}}, "explicit list of documents"},
+		{"bulk_download all", "/api/documents/bulk_download/", map[string]any{"all": true, "filters": map[string]any{}}, "selecting documents by filter (all)"},
 		{"bulk_download empty", "/api/documents/bulk_download/", map[string]any{"documents": []int{}}, "explicit list of documents"},
 		{"rotate", "/api/documents/rotate/", map[string]any{"documents": []int{2}, "degrees": 90}, ""},
 		{"reprocess", "/api/documents/reprocess/", map[string]any{"documents": []int{2}}, ""},
 		{"delete", "/api/documents/delete/", map[string]any{"documents": []int{2}}, ""},
 		{"selection_data", "/api/documents/selection_data/", map[string]any{"documents": []int{2}}, ""},
+		{"selection_data all", "/api/documents/selection_data/", map[string]any{"all": true, "filters": map[string]any{"tags__id__all": "7"}}, ""},
+		{"rotate all", "/api/documents/rotate/", map[string]any{"all": true, "degrees": 90}, "selecting documents by filter (all)"},
+		{"reprocess all", "/api/documents/reprocess/", map[string]any{"all": true, "filters": map[string]any{"title__icontains": "x"}}, "selecting documents by filter (all)"},
+		{"delete all", "/api/documents/delete/", map[string]any{"all": true, "excluded_documents": []int{1}}, "selecting documents by filter (all)"},
+		{"delete all as string", "/api/documents/delete/", map[string]any{"all": "true"}, "selecting documents by filter (all)"},
+		{"delete all false", "/api/documents/delete/", map[string]any{"all": false, "documents": []int{2}}, ""},
+		{"delete filters without all", "/api/documents/delete/", map[string]any{"documents": []int{2}, "filters": map[string]any{}}, "selecting documents by filter (filters)"},
+		{"bulk_edit all", "/api/documents/bulk_edit/", map[string]any{"all": true, "method": "set_correspondent", "parameters": map[string]any{"correspondent": 1}}, "selecting documents by filter (all)"},
+		{"bulk_edit excluded", "/api/documents/bulk_edit/", map[string]any{"documents": []int{2}, "excluded_documents": []int{1}, "method": "set_correspondent", "parameters": map[string]any{"correspondent": 1}}, "selecting documents by filter (excluded_documents)"},
+		{"bulk_edit by id", "/api/documents/bulk_edit/", map[string]any{"documents": []int{2}, "method": "set_correspondent", "parameters": map[string]any{"correspondent": 1}}, ""},
 		{"storage path test", "/api/storage_paths/test/", map[string]any{"document": 2, "path": "{{ document.content }}"}, "testing storage paths is not allowed"},
 		{"share link bundle create", "/api/share_link_bundles/", map[string]any{"documents": []int{2}}, "share link bundles is not allowed"},
 		{"share link bundle rebuild", "/api/share_link_bundles/5/rebuild/", nil, "share link bundles is not allowed"},
@@ -1489,4 +1499,13 @@ func TestPolicyNoLeakThroughAnyTool(t *testing.T) {
 	if tools := found[secretMarker]; len(tools) > 0 {
 		t.Errorf("secret marker (other documents) leaked while working on the full-tier document: %v", slices.Sorted(maps.Keys(tools)))
 	}
+}
+
+// Paperless also parses form data, so a document action whose body is not a
+// JSON object could select documents with "all" unseen.
+func TestPolicySelectionNeedsJSON(t *testing.T) {
+	fp := newFakePaperless(t)
+	c := fp.policyClient(t)
+	status, data := send(t, c, "POST", "/api/documents/delete/", []byte("all=true"), "application/x-www-form-urlencoded")
+	assertBlocked(t, fp, status, data, "POST", "/api/documents/delete/", "the request body must be a JSON object")
 }

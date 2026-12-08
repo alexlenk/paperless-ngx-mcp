@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -16,12 +17,35 @@ func registerPageImageTools(srv *server.MCPServer, client *Client) {
 			withNumber("id", mcp.Description("Document ID"), mcp.Required()),
 			withNumber("page", mcp.Description("Page number, 1-indexed (default: 1)")),
 			withNumber("max_width", mcp.Description(fmt.Sprintf("Maximum rendered width in pixels, %d-%d (default: 1500)", minPageImageWidth, maxPageImageWidth))),
-			mcp.WithString("region", mcp.Description("Optional crop region as JSON ARRAY [x0,y0,x1,y1] with values as FRACTIONS of page width/height (0-1), not pixels — e.g. [0,0,0.5,0.5] is the top-left quarter. The region is re-rendered at higher resolution, so use it to zoom into fine detail like handwriting or small print.")),
+			withJSONArray("region", mcp.Description("Array of 4 numbers: optional crop region [x0,y0,x1,y1] with values as FRACTIONS of page width/height (0-1), not pixels — e.g. [0,0,0.5,0.5] is the top-left quarter. The region is re-rendered at higher resolution, so use it to zoom into fine detail like handwriting or small print.")),
 			mcp.WithBoolean("grayscale", mcp.Description("Render in grayscale, ~3x smaller with no legibility loss on scans (default: true)")),
 			mcp.WithString("format", mcp.Description("Output image format: jpeg (default) or png")),
+			withVersion("Version id to render (from document_version_list); default the latest version. "+versionIDNote),
 		),
 		handleDocumentPageImage(client),
 	)
+}
+
+// thumbnailHint points to the preview paperless-ngx renders for every document.
+const thumbnailHint = "document_download with variant: thumbnail and content: true returns a small preview image of the first page"
+
+// fileLabel names what was rendered: document id, or version of document id.
+func fileLabel(id, version int) string {
+	if version != 0 {
+		return fmt.Sprintf("version %d of document %d", version, id)
+	}
+	return fmt.Sprintf("document %d", id)
+}
+
+// unrenderableMessage explains why a document's file can't be rendered. The
+// file fetched is the archived PDF when one exists, so getting anything else
+// means there is none.
+func unrenderableMessage(id, version int, contentType string) string {
+	msg := fmt.Sprintf("%s has no archived PDF, and its file (%s) can't be rendered here: only PDF, PNG, JPEG, GIF and WebP can. %s.", fileLabel(id, version), contentType, thumbnailHint)
+	if strings.HasPrefix(contentType, "image/") {
+		msg += " For a PDF of this image, set archive_file_generation to auto or always (config_update), then run document_reprocess on it."
+	}
+	return msg
 }
 
 func handleDocumentPageImage(client *Client) server.ToolHandlerFunc {
@@ -31,16 +55,32 @@ func handleDocumentPageImage(client *Client) server.ToolHandlerFunc {
 			return errRes, nil
 		}
 
-		page := int(request.GetFloat("page", 1))
+		page, given, errRes := optionalInt(request, "page")
+		if errRes != nil {
+			return errRes, nil
+		}
+		if !given {
+			page = 1
+		}
 		if page < 1 {
 			return errResult(fmt.Sprintf("page must be >= 1, got %d", page)), nil
 		}
 
-		maxWidth := int(request.GetFloat("max_width", 1500))
+		maxWidth, given, errRes := optionalInt(request, "max_width")
+		if errRes != nil {
+			return errRes, nil
+		}
+		if !given {
+			maxWidth = 1500
+		}
 		maxWidth = min(max(maxWidth, minPageImageWidth), maxPageImageWidth)
 
 		var region *[4]float64
-		if regionStr := request.GetString("region", ""); regionStr != "" {
+		regionStr, err := getJSONArgText(request, "region")
+		if err != nil {
+			return errResult(err.Error()), nil
+		}
+		if regionStr != "" {
 			r, err := parseRegion(regionStr)
 			if err != nil {
 				return errResult(err.Error()), nil
@@ -48,7 +88,15 @@ func handleDocumentPageImage(client *Client) server.ToolHandlerFunc {
 			region = &r
 		}
 
-		grayscale := request.GetBool("grayscale", true)
+		grayscale, errRes := optionalBool(request, "grayscale", true)
+		if errRes != nil {
+			return errRes, nil
+		}
+
+		version, errRes := optionalVersion(request)
+		if errRes != nil {
+			return errRes, nil
+		}
 
 		format := request.GetString("format", "jpeg")
 		switch format {
@@ -57,7 +105,7 @@ func handleDocumentPageImage(client *Client) server.ToolHandlerFunc {
 			return errResult(fmt.Sprintf("invalid format %q: must be jpeg or png", format)), nil
 		}
 
-		body, meta, err := fetchDocument(ctx, client, id, "archived")
+		body, meta, err := fetchDocument(ctx, client, id, "archived", version)
 		if err != nil {
 			return errResult(err.Error()), nil
 		}
@@ -97,7 +145,7 @@ func handleDocumentPageImage(client *Client) server.ToolHandlerFunc {
 				}
 				img, decErr := decodeImage(data, meta.contentType)
 				if decErr != nil {
-					return errResult(fmt.Sprintf("decode document %d image: %s", id, decErr)), nil
+					return errResult(fmt.Sprintf("decode %s image: %s. %s.", fileLabel(id, version), decErr, thumbnailHint)), nil
 				}
 				if region != nil {
 					if err := ctx.Err(); err != nil {
@@ -123,7 +171,7 @@ func handleDocumentPageImage(client *Client) server.ToolHandlerFunc {
 				}
 				rendered.pageCount = 1
 			default:
-				return errResult(fmt.Sprintf("document %d is %s: only PDF and image documents can be rendered", id, meta.contentType)), nil
+				return errResult(unrenderableMessage(id, version, meta.contentType)), nil
 			}
 
 			summary := fmt.Sprintf("Document %d, page %d of %d, %dx%d px", id, page, rendered.pageCount, rendered.width, rendered.height)
