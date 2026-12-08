@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"io"
 	"net/http"
+	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -49,6 +51,59 @@ func TestTruncateUTF8(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := truncateUTF8(tt.in, tt.n); got != tt.want {
 				t.Errorf("truncateUTF8(%q, %d) = %q, want %q", tt.in, tt.n, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestTruncateUTF8Tail(t *testing.T) {
+	tests := []struct {
+		in   string
+		n    int
+		want string
+	}{
+		{"hello", 10, "hello"},
+		{"hello", 5, "hello"},
+		{"hello", 3, "llo"},
+		{"aé", 1, ""},  // the last byte is inside é, so nothing whole fits
+		{"éa", 2, "a"}, // starting mid-rune moves forward to a
+		{"xéy", 3, "éy"},
+		{"hello", 0, ""},
+	}
+	for _, tt := range tests {
+		if got := truncateUTF8Tail(tt.in, tt.n); got != tt.want {
+			t.Errorf("truncateUTF8Tail(%q, %d) = %q, want %q", tt.in, tt.n, got, tt.want)
+		}
+	}
+}
+
+func TestAddMultiParam(t *testing.T) {
+	allowed := []string{"a", "b", "c"}
+	tests := []struct {
+		name    string
+		args    map[string]any
+		want    url.Values
+		wantErr bool
+	}{
+		{"absent", map[string]any{}, url.Values{}, false},
+		{"null", map[string]any{"f": nil}, url.Values{}, false},
+		{"empty string", map[string]any{"f": ""}, url.Values{}, false},
+		{"single string", map[string]any{"f": "b"}, url.Values{"f": {"b"}}, false},
+		{"array", map[string]any{"f": []any{"a", "c"}}, url.Values{"f": {"a", "c"}}, false},
+		{"empty array", map[string]any{"f": []any{}}, url.Values{}, false},
+		{"invalid value", map[string]any{"f": []any{"a", "z"}}, url.Values{}, true},
+		{"non-string item", map[string]any{"f": []any{"a", float64(1)}}, url.Values{}, true},
+		{"wrong type", map[string]any{"f": float64(1)}, url.Values{}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			params := url.Values{}
+			errRes := addMultiParam(params, makeRequest(tt.args), "f", allowed)
+			if (errRes != nil) != tt.wantErr {
+				t.Fatalf("errRes = %v, wantErr %v", errRes, tt.wantErr)
+			}
+			if !reflect.DeepEqual(params, tt.want) {
+				t.Errorf("params = %v, want %v", params, tt.want)
 			}
 		})
 	}
@@ -129,34 +184,12 @@ func TestStripNotesFields(t *testing.T) {
 	if _, ok := empty["notes"]; ok {
 		t.Error("empty notes array should be stripped")
 	}
-	if _, ok := empty["notes_count"]; ok {
-		t.Error("notes_count should be absent for empty notes")
+	if empty["notes_count"] != 0 {
+		t.Errorf("notes_count = %v, want 0 for empty notes", empty["notes_count"])
 	}
 
 	if _, ok := items[2].(map[string]any)["notes_count"]; ok {
 		t.Error("notes_count should be absent when notes field is missing")
-	}
-}
-
-func TestHandlePaginatedListStripsAllIDs(t *testing.T) {
-	body := map[string]any{
-		"count":   2,
-		"all":     []int{1, 2, 3, 4, 5, 6, 7, 8},
-		"results": []map[string]any{{"id": 1}, {"id": 2}},
-	}
-
-	rh := newRouteHandler(t)
-	rh.Handle("GET", "/api/correspondents/", jsonHandler(t, 200, body))
-	client := testClientAndServer(t, rh)
-
-	result := callTool(t, handlePaginatedList(client, "/api/correspondents/"), nil)
-	assertNotError(t, result)
-	m := resultJSON(t, result)
-	if _, ok := m["all"]; ok {
-		t.Error("all ID array should be stripped by default")
-	}
-	if m["count"] != float64(2) {
-		t.Errorf("count = %v, want 2", m["count"])
 	}
 }
 
@@ -315,23 +348,6 @@ func TestWithNumberSchema(t *testing.T) {
 	}
 	if prop["pattern"] != `^-?\d+$` {
 		t.Errorf("pattern = %v, want integer pattern", prop["pattern"])
-	}
-}
-
-func TestWithNullableNumberSchema(t *testing.T) {
-	tool := mcp.NewTool("test_tool",
-		withNullableNumber("correspondent", mcp.Description("Correspondent ID")),
-	)
-	prop, ok := tool.InputSchema.Properties["correspondent"].(map[string]any)
-	if !ok {
-		t.Fatal("expected correspondent property")
-	}
-	types, ok := prop["type"].([]string)
-	if !ok {
-		t.Fatalf("expected type to be []string, got %T", prop["type"])
-	}
-	if len(types) != 3 || types[0] != "integer" || types[1] != "string" || types[2] != "null" {
-		t.Errorf("type = %v, want [integer string null]", types)
 	}
 }
 

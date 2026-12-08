@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/mark3labs/mcp-go/mcp"
 )
 
 func TestDocumentList(t *testing.T) {
@@ -35,7 +37,6 @@ func TestDocumentListTruncatesContent(t *testing.T) {
 		"count":    1,
 		"next":     nil,
 		"previous": nil,
-		"all":      []int{1, 2, 3, 4, 5},
 		"results":  []map[string]any{{"id": 1, "title": "Invoice", "content": longContent}},
 	}
 
@@ -54,16 +55,12 @@ func TestDocumentListTruncatesContent(t *testing.T) {
 	if doc["content_truncated"] != true {
 		t.Error("content_truncated should be true")
 	}
-	if _, ok := m["all"]; ok {
-		t.Error("all ID array should be stripped by default")
-	}
 }
 
 func TestDocumentListFullContent(t *testing.T) {
 	longContent := strings.Repeat("x", 2000)
 	docs := map[string]any{
 		"count":   1,
-		"all":     []int{1},
 		"results": []map[string]any{{"id": 1, "content": longContent}},
 	}
 
@@ -72,8 +69,7 @@ func TestDocumentListFullContent(t *testing.T) {
 
 	client := testClientAndServer(t, rh)
 	result := callTool(t, handleDocumentList(client), map[string]any{
-		"full_content":    true,
-		"include_all_ids": true,
+		"full_content": true,
 	})
 	assertNotError(t, result)
 
@@ -84,9 +80,6 @@ func TestDocumentListFullContent(t *testing.T) {
 	}
 	if _, ok := doc["content_truncated"]; ok {
 		t.Error("content_truncated should be absent with full_content=true")
-	}
-	if _, ok := m["all"]; !ok {
-		t.Error("all ID array should be present with include_all_ids=true")
 	}
 }
 
@@ -176,8 +169,8 @@ func TestDocumentListStripsNotes(t *testing.T) {
 	}
 
 	noNotes := m["results"].([]any)[1].(map[string]any)
-	if _, ok := noNotes["notes_count"]; ok {
-		t.Error("notes_count should be absent for documents without notes")
+	if noNotes["notes_count"] != float64(0) {
+		t.Errorf("notes_count = %v, want 0 for documents without notes", noNotes["notes_count"])
 	}
 }
 
@@ -282,8 +275,8 @@ func TestDocumentUpdateClearCorrespondent(t *testing.T) {
 
 	client := testClientAndServer(t, rh)
 	result := callTool(t, handleDocumentUpdate(client), map[string]any{
-		"id":            float64(1),
-		"correspondent": nil,
+		"id":    float64(1),
+		"clear": []any{"correspondent"},
 	})
 	assertNotError(t, result)
 
@@ -332,11 +325,18 @@ func TestDocumentUpdateContentEmpty(t *testing.T) {
 	})
 
 	client := testClientAndServer(t, rh)
+	// "" is not given (padding); clear: ["content"] empties the text.
 	result := callTool(t, handleDocumentUpdate(client), map[string]any{
 		"id":      float64(1),
 		"content": "",
 	})
+	assertIsError(t, result)
+	result = callTool(t, handleDocumentUpdate(client), map[string]any{
+		"id":    float64(1),
+		"clear": []any{"content"},
+	})
 	assertNotError(t, result)
+	assertIsError(t, callTool(t, handleDocumentUpdate(client), map[string]any{"id": float64(1), "content": "x", "clear": []any{"content"}}))
 
 	if _, ok := capturedBody["content"]; !ok {
 		t.Error("expected content in body")
@@ -385,7 +385,7 @@ func TestDocumentUpdateClearOwner(t *testing.T) {
 	client := testClientAndServer(t, rh)
 	result := callTool(t, handleDocumentUpdate(client), map[string]any{
 		"id":    float64(1),
-		"owner": nil,
+		"clear": `["owner"]`, // a JSON string works too
 	})
 	assertNotError(t, result)
 
@@ -420,15 +420,17 @@ func TestDocumentNoteList(t *testing.T) {
 	notes := []map[string]any{{"id": 1, "note": "test note"}}
 
 	rh := newRouteHandler(t)
+	rootRoute(rh, "1", 1)
 	rh.Handle("GET", "/api/documents/1/notes/", jsonHandler(t, 200, notes))
 
 	client := testClientAndServer(t, rh)
-	result := callTool(t, handleGetByID(client, "/api/documents/%d/notes/"), map[string]any{"id": float64(1)})
+	result := callTool(t, handleDocumentNoteList(client), map[string]any{"id": float64(1)})
 	assertNotError(t, result)
 }
 
 func TestDocumentNoteAdd(t *testing.T) {
 	rh := newRouteHandler(t)
+	rootRoute(rh, "1", 1)
 	rh.Handle("POST", "/api/documents/1/notes/", jsonHandler(t, 201, map[string]any{"id": 1, "note": "new note"}))
 
 	client := testClientAndServer(t, rh)
@@ -447,6 +449,7 @@ func TestDocumentNoteAddRequiresNote(t *testing.T) {
 
 func TestDocumentNoteDelete(t *testing.T) {
 	rh := newRouteHandler(t)
+	rootRoute(rh, "1", 1)
 	rh.Handle("DELETE", "/api/documents/1/notes/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("id") != "5" {
 			t.Errorf("note id query param = %q, want 5", r.URL.Query().Get("id"))
@@ -473,7 +476,7 @@ func TestDocumentMetadata(t *testing.T) {
 	assertNotError(t, result)
 }
 
-func TestDocumentSuggestions(t *testing.T) {
+func TestDocumentClassifierSuggestions(t *testing.T) {
 	suggestions := map[string]any{"correspondents": []any{1, 2}, "tags": []any{3}}
 
 	rh := newRouteHandler(t)
@@ -648,5 +651,120 @@ func TestAPIErrorHandling(t *testing.T) {
 	m := resultJSON(t, result)
 	if m["status_code"] != float64(404) {
 		t.Errorf("status_code = %v, want 404", m["status_code"])
+	}
+}
+
+func TestDocumentHistoryAuditLogOffHint(t *testing.T) {
+	rh := newRouteHandler(t)
+	rh.Handle("GET", "/api/documents/1/history/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(400)
+		w.Write([]byte("Audit log is disabled"))
+	})
+	rh.Handle("GET", "/api/documents/2/history/", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(403)
+		w.Write([]byte(`{"detail":"Insufficient permissions"}`))
+	})
+	rh.Handle("GET", "/api/documents/3/history/", jsonHandler(t, 200, []any{}))
+	client := testClientAndServer(t, rh)
+	h := handleDocumentHistory(client)
+
+	blocks := textBlocks(callTool(t, h, map[string]any{"id": float64(1)}))
+	if len(blocks) != 2 || !strings.Contains(blocks[0], "Audit log is disabled") || blocks[1] != auditLogOffHint.text {
+		t.Fatalf("audit log off: blocks = %q", blocks)
+	}
+	result := callTool(t, h, map[string]any{"id": float64(2)})
+	assertIsError(t, result)
+	if blocks := textBlocks(result); len(blocks) != 1 {
+		t.Errorf("403: want no hint, got %q", blocks)
+	}
+	result = callTool(t, h, map[string]any{"id": float64(3)})
+	assertNotError(t, result)
+	if blocks := textBlocks(result); len(blocks) != 1 {
+		t.Errorf("success: want one block, got %q", blocks)
+	}
+}
+
+func TestDocumentEmailFailureHint(t *testing.T) {
+	status, reply := 500, "Error emailing documents, check logs for more detail."
+	rh := newRouteHandler(t)
+	rh.Handle("POST", "/api/documents/email/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(status)
+		w.Write([]byte(reply))
+	})
+	client := testClientAndServer(t, rh)
+	args := map[string]any{"documents": "[1]", "to": "user@example.com", "subject": "Doc", "body": "Hi"}
+
+	result := callTool(t, handleDocumentEmail(client), args)
+	assertIsError(t, result)
+	if blocks := textBlocks(result); len(blocks) != 2 || blocks[1] != emailFailedHint.text {
+		t.Fatalf("send failure: blocks = %q", blocks)
+	}
+	// Another 500 (a proxy, an unhandled server error) gets no hint.
+	reply = "<html>Internal Server Error</html>"
+	if blocks := textBlocks(callTool(t, handleDocumentEmail(client), args)); len(blocks) != 1 {
+		t.Errorf("other 500: want no hint, got %q", blocks)
+	}
+	// Nor does the same text with another status.
+	status, reply = 400, `{"detail":"Error emailing documents"}`
+	if blocks := textBlocks(callTool(t, handleDocumentEmail(client), args)); len(blocks) != 1 {
+		t.Errorf("400: want no hint, got %q", blocks)
+	}
+}
+
+func TestWithAPIHints(t *testing.T) {
+	hints := []apiHint{{400, "alpha", "hint A"}, {400, "beta", "hint B"}, {500, "alpha", "hint C"}}
+	errRes := func() *mcp.CallToolResult { return apiErrorResult(400, []byte("alpha beta"), "GET", "/x/") }
+
+	if blocks := textBlocks(withAPIHints(errRes(), 400, []byte("alpha beta"), hints)); len(blocks) != 3 || blocks[1] != "hint A" || blocks[2] != "hint B" {
+		t.Errorf("two matching hints: blocks = %q", blocks)
+	}
+	if blocks := textBlocks(withAPIHints(errRes(), 400, []byte("gamma"), hints)); len(blocks) != 1 {
+		t.Errorf("no phrase match: blocks = %q", blocks)
+	}
+	if blocks := textBlocks(withAPIHints(errRes(), 404, []byte("alpha"), hints)); len(blocks) != 1 {
+		t.Errorf("status mismatch: blocks = %q", blocks)
+	}
+	ok := mcp.NewToolResultText("fine")
+	if blocks := textBlocks(withAPIHints(ok, 400, []byte("alpha"), hints)); len(blocks) != 1 {
+		t.Errorf("non-error result changed: blocks = %q", blocks)
+	}
+	if withAPIHints(nil, 400, []byte("alpha"), hints) != nil {
+		t.Error("nil result should stay nil")
+	}
+}
+
+func TestDocumentGetIncludePermissions(t *testing.T) {
+	var got captured
+	rh := newRouteHandler(t)
+	rh.Handle("GET", "/api/documents/1/", captureHandler(t, &got, 200, map[string]any{"id": 1}))
+	rh.Handle("GET", "/api/documents/1/metadata/", captureHandler(t, &got, 200, map[string]any{}))
+	client := testClientAndServer(t, rh)
+
+	assertNotError(t, callTool(t, handleDocumentGet(client), map[string]any{"id": float64(1)}))
+	if got.query.Has("full_perms") {
+		t.Errorf("full_perms sent without include_permissions: %v", got.query)
+	}
+	assertNotError(t, callTool(t, handleDocumentGet(client), map[string]any{"id": float64(1), "include_permissions": true, "version": float64(7)}))
+	if got.query.Get("full_perms") != "true" || got.query.Get("version") != "7" {
+		t.Errorf("query = %v, want full_perms=true and version=7", got.query)
+	}
+	assertNotError(t, callTool(t, handleGetByIDWithVersion(client, "/api/documents/%d/metadata/"), map[string]any{"id": float64(1)}))
+	if got.query.Has("full_perms") {
+		t.Errorf("document_metadata sent full_perms: %v", got.query)
+	}
+}
+
+// A field named twice in clear is cleared once, not reported as a conflict.
+func TestDocumentUpdateClearRepeated(t *testing.T) {
+	var got captured
+	rh := newRouteHandler(t)
+	rh.Handle("PATCH", "/api/documents/5/", captureHandler(t, &got, 200, map[string]any{"id": 5}))
+	client := testClientAndServer(t, rh)
+	result := callTool(t, handleDocumentUpdate(client), map[string]any{"id": float64(5), "clear": []any{"content", "content"}})
+	assertNotError(t, result)
+	if v, ok := got.body["content"]; !ok || v != "" {
+		t.Errorf("body = %v, want content \"\"", got.body)
 	}
 }

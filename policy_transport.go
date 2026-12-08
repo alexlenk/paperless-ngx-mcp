@@ -15,7 +15,7 @@ import (
 )
 
 // policyTransport is the http.RoundTripper that enforces the policy filter.
-// It sits under Client.httpClient, so every Paperless request passes through
+// It sits under both of Client's HTTP clients, so every Paperless request passes through
 // it. Rules run before a request is forwarded (a blocked request is never
 // sent) and after the response returns (document text is removed from JSON
 // bodies of documents outside the full tier).
@@ -181,6 +181,9 @@ func (t *policyTransport) checkDocuments(req *http.Request, rest []string, body 
 
 	id, isDoc := parseID(rest[0])
 	if !isDoc {
+		if resp := t.checkSelection(req, rest[0], body); resp != nil {
+			return resp, nil
+		}
 		switch rest[0] {
 		case "email":
 			return t.block(req, "emailing documents is not allowed"), nil
@@ -227,6 +230,33 @@ func (t *policyTransport) checkDocuments(req *http.Request, rest []string, body 
 		return t.block(req, "full text is not available for document %d (tier: %s)", id, tr), nil
 	}
 	return nil, nil
+}
+
+// checkSelection refuses document actions that select documents by filter
+// instead of by ID. Since API v10, bulk_edit, bulk_download, rotate, delete and
+// reprocess accept "all": true with optional "filters" and
+// "excluded_documents"; the filter checks the IDs a request names, so such a
+// selection is refused outright. The body must be a JSON object: Paperless
+// also parses form data, which could carry "all" unseen. selection_data only
+// returns counts of metadata and post_document is a multipart upload, so both
+// are left to their own rules.
+func (t *policyTransport) checkSelection(req *http.Request, action string, body []byte) *http.Response {
+	if req.Method != http.MethodPost || action == "selection_data" || action == "post_document" {
+		return nil
+	}
+	obj, ok := t.jsonObject(req, body)
+	if !ok {
+		return t.block(req, "the request body must be a JSON object")
+	}
+	if all, has := obj["all"]; has && all != nil && all != false {
+		return t.block(req, "selecting documents by filter (all) is not allowed: list the documents by ID")
+	}
+	for _, key := range []string{"filters", "excluded_documents"} {
+		if v, has := obj[key]; has && v != nil {
+			return t.block(req, "selecting documents by filter (%s) is not allowed: list the documents by ID", key)
+		}
+	}
+	return nil
 }
 
 // checkDocumentWrite applies rule 2 to PATCH and PUT on a document.

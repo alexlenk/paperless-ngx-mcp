@@ -13,7 +13,7 @@ MCP server for Paperless-ngx document management, built in Go.
 - `policy_transport.go` — Policy filter RoundTripper: request and response rules
 - `helpers.go` — Shared helpers (errResult, jsonResult, doRequest, param helpers)
 - `cache.go` — In-memory TTL cache for metadata list endpoints
-- `tools_documents.go` — Document tool handlers (CRUD, notes, metadata, suggestions, upload, email)
+- `tools_documents.go` — Document tool handlers (CRUD, notes, metadata, classifier suggestions, upload, email)
 - `tools_download.go` — Document download and cleanup tool handlers
 - `download.go` — Downloader (per-instance temp dir, concurrency, file tracking)
 - `tools_tags.go` — Tag tool handlers
@@ -22,13 +22,24 @@ MCP server for Paperless-ngx document management, built in Go.
 - `tools_storage_paths.go` — Storage path tool handlers
 - `tools_custom_fields.go` — Custom field tool handlers
 - `tools_search.go` — Search and statistics tool handlers
+- `tools_ai.go` — AI tool handlers (`document_ai_suggestions`, `document_chat`), on the client's long-request path
 - `tools_bulk.go` — Bulk operation tool handlers
 - `tools_saved_views.go` — Saved view tool handlers
 - `tools_share_links.go` — Share link tool handlers
 - `tools_users.go` — User, group, and profile tool handlers
 - `tools_mail.go` — Mail account, mail rule, and processed mail tool handlers
-- `tools_workflows.go` — Workflow, trigger, and action tool handlers
+- `tools_workflows.go` — Workflow, trigger, and action tool handlers, `workflow_run`
+- `workflow_schema.go` — loads `schema/workflow.cue`, derives the workflow tools' input schemas, normalises and validates calls
+- `schema/workflow.cue` — typed workflow, trigger and action request schemas (kept in step with upstream by `TestWorkflowCUEMatchesUpstream` and `testdata/upstream/`)
 - `tools_system.go` — System status, config, tasks, logs, and trash tool handlers
+- `task_wait.go` — waiting on tasks (`wait`, `task_wait`) and progress notifications
+- `tools_document_versions.go` — document version tools
+- `tools_document_actions.go` — file operations (rotate, merge, edit_pdf, remove_password, reprocess, bulk delete)
+- `tools_page_image.go`, `render.go` — `document_page_image` and PDFium (WebAssembly) rendering
+- `document_filters.go` — `document_list` filters and the selection tools' `filters`
+- `nulls.go` — null/padding middleware (`dropNullArgs`)
+- `matching.go` — `matching_algorithm` names
+- `saved_view_rules.go` — saved view rule type table
 - `test_helpers_test.go` — Shared test infrastructure (mock server, helpers)
 - `shutdown_test.go` — Subprocess shutdown tests (Unix only); its `TestMain` runs `main()` when `PAPERLESS_MCP_TEST_RUN_MAIN=1`
 - `.omp/AGENTS.md` — This developer guide (omp agent context)
@@ -82,10 +93,11 @@ The MCP server is configured via environment variables:
 | `PAPERLESS_MCP_POLICY_*` | no | Optional policy filter, off by default (see README "Policy filter"); required for `serve` |
 | `PAPERLESS_MCP_ACCESS_TEAM_DOMAIN`, `PAPERLESS_MCP_ACCESS_AUD`, `PAPERLESS_MCP_ALLOWED_EMAILS`, `PAPERLESS_MCP_TOOLS` | for `serve` | Cloudflare Access checks (see README "HTTP mode") |
 | `PAPERLESS_MCP_HTTP_ADDR` | no | `serve` listen address, default `:8080` |
+| `PAPERLESS_MCP_AI_TIMEOUT` | no | Seconds the AI tools may take, 1 to 3600 (default 300) |
 
 ## Architecture
 
-- **HTTP Client**: Token auth + API v9 versioning on all requests
+- **HTTP Client**: Token auth + API v10 versioning on all requests (Paperless-ngx 3.5.0+; no runtime version check)
 - **MCP transport**: stdio via mark3labs/mcp-go
 - **Caching**: In-memory TTL cache for metadata lists (tags, correspondents, document types, storage paths, custom fields)
 - **Stateless**: No local database — all state lives in Paperless-ngx
