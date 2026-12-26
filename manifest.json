@@ -72,6 +72,34 @@
       "required": false,
       "default": ""
     },
+    "policy_restricted_visible": {
+      "type": "boolean",
+      "title": "Policy: show restricted documents",
+      "description": "Show restricted documents in reduced form (dates, correspondent, document type, tags and the custom fields named below). Only for an API user that may view them. Off by default.",
+      "required": false,
+      "default": false
+    },
+    "policy_restricted_titles": {
+      "type": "boolean",
+      "title": "Policy: show restricted titles",
+      "description": "Also show the titles of restricted documents.",
+      "required": false,
+      "default": false
+    },
+    "policy_restricted_custom_fields": {
+      "type": "string",
+      "title": "Policy: custom fields shown on restricted documents",
+      "description": "Comma-separated custom field names whose values are shown on restricted documents.",
+      "required": false,
+      "default": ""
+    },
+    "policy_restricted_writable_custom_fields": {
+      "type": "string",
+      "title": "Policy: custom fields writable on restricted documents",
+      "description": "Comma-separated custom field names the agent may show and change on restricted documents. Everything else about them is read-only.",
+      "required": false,
+      "default": ""
+    },
     "ai_timeout": {
       "type": "number",
       "title": "AI Request Timeout (seconds)",
@@ -98,6 +126,10 @@
         "PAPERLESS_MCP_POLICY_RESTRICTED_TAGS": "${user_config.policy_restricted_tags}",
         "PAPERLESS_MCP_POLICY_PROTECTED_TAGS": "${user_config.policy_protected_tags}",
         "PAPERLESS_MCP_POLICY_PROTECTED_CUSTOM_FIELDS": "${user_config.policy_protected_custom_fields}",
+        "PAPERLESS_MCP_POLICY_RESTRICTED_VISIBLE": "${user_config.policy_restricted_visible}",
+        "PAPERLESS_MCP_POLICY_RESTRICTED_TITLES": "${user_config.policy_restricted_titles}",
+        "PAPERLESS_MCP_POLICY_RESTRICTED_CUSTOM_FIELDS": "${user_config.policy_restricted_custom_fields}",
+        "PAPERLESS_MCP_POLICY_RESTRICTED_WRITABLE_CUSTOM_FIELDS": "${user_config.policy_restricted_writable_custom_fields}",
         "PAPERLESS_MCP_AI_TIMEOUT": "${user_config.ai_timeout}"
       },
       "platform_overrides": {

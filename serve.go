@@ -52,7 +52,7 @@ var shutdownTimeout = 10 * time.Second
 const remoteInstructions = `
 
 ## Remote (HTTP) Mode
-This server runs over HTTP. document_download returns file content inline only (no disk downloads, no dest_dir, no cleanup_downloads), and document_upload is not available. The policy filter is on: documents outside the full tier show metadata only, and blocked calls return errors starting with "policy:". When you create a tag for the user (tag_create), pass no_owner: true so that they can see it, and matching_algorithm: none unless they want paperless-ngx to assign it to new documents.`
+This server runs over HTTP. document_download returns file content inline only (no disk downloads, no dest_dir, no cleanup_downloads), and document_upload is not available. The policy filter is on: documents outside the full tier show metadata only, and blocked calls return errors starting with "policy:". A document marked restricted: true shows only a few keys on purpose, and restricted_excluded: true means that a search left such documents out: filter by tag, correspondent, document type, date or a custom field they show to find them. When you create a tag for the user (tag_create), pass no_owner: true so that they can see it, and matching_algorithm: none unless they want paperless-ngx to assign it to new documents.`
 
 func serveCmd() *cobra.Command {
 	var downloadConcurrency int
