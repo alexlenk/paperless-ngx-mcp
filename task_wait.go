@@ -265,15 +265,16 @@ func taskWaitResult(outcome map[string]any) (*mcp.CallToolResult, error) {
 // respondWithWait finishes a tool that starts a task. Without wait it returns
 // the API response as before. With wait it reads the task id from the
 // response, waits, and returns the outcome with the original response under
-// "response". followOn may add a follow_on hint from the task record.
+// "response". followOn may add a follow_on hint from the task record. A
+// matching hint is added to the error result of a refused request.
 func respondWithWait(ctx context.Context, client *Client, request mcp.CallToolRequest, wait bool, timeout time.Duration,
 	resp *httpResponse, err error, method, path string,
-	followOn func(task map[string]any) map[string]any,
+	followOn func(task map[string]any) map[string]any, hints ...apiHint,
 ) (*mcp.CallToolResult, error) {
 	if !wait {
-		return doRequest(resp, err, method, path)
+		return doRequest(resp, err, method, path, hints...)
 	}
-	body, errRes := doRequestBody(resp, err, method, path)
+	body, errRes := doRequestBody(resp, err, method, path, hints...)
 	if errRes != nil {
 		return errRes, nil
 	}

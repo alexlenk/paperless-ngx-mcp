@@ -80,7 +80,11 @@ func handleDocumentBulkEdit(client *Client) server.ToolHandlerFunc {
 		path := "/api/documents/bulk_edit/"
 		resp, err := client.Post(ctx, path, body)
 		// Metadata methods finish inside the bulk task: nothing follows on.
-		return respondWithWait(ctx, client, request, wait, timeout, resp, err, "POST", path, nil)
+		var hints []apiHint
+		if method == "modify_custom_fields" {
+			hints = append(hints, documentLinkHint)
+		}
+		return respondWithWait(ctx, client, request, wait, timeout, resp, err, "POST", path, nil, hints...)
 	}
 }
 

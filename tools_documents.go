@@ -55,7 +55,7 @@ func registerDocumentTools(srv *server.MCPServer, client *Client) {
 			withJSONArray("tags", mcp.Description("Array of tag IDs; replaces the document's tags. Each tag also brings its ancestors. Removing a tag also removes its descendants, even ones still listed, except a newly added tag and its ancestors (so adding a child keeps its parent)")),
 			withNumber("archive_serial_number", mcp.Description("Archive serial number (clear: [\"archive_serial_number\"] removes it)")),
 			withNumber("owner", mcp.Description("Owner user ID (clear: [\"owner\"] removes the owner)")),
-			withJSONArray("custom_fields", mcp.Description("Array of {field: custom field id, value}; replaces the document's custom fields, so fields left out are removed with their values; to add, change or remove a few fields without listing the rest, use document_bulk_edit modify_custom_fields with documents: [id] (wait: true)")),
+			withJSONArray("custom_fields", mcp.Description("Array of {field: custom field id, value}; replaces the document's custom fields, so fields left out are removed with their values; to add, change or remove a few fields without listing the rest, use document_custom_fields_modify. A document link value needs change permission on every linked document, also when it is unchanged (otherwise a 403 \"Insufficient permissions.\")")),
 			withClear(documentUpdateClearable...),
 		),
 		handleDocumentUpdate(client),
@@ -299,7 +299,11 @@ func handleDocumentUpdate(client *Client) server.ToolHandlerFunc {
 			target += "?" + versionParams(version).Encode()
 		}
 		resp, err := client.Patch(ctx, target, body)
-		return doRequest(resp, err, "PATCH", path)
+		var hints []apiHint
+		if _, ok := body["custom_fields"]; ok {
+			hints = append(hints, documentLinkHint)
+		}
+		return doRequest(resp, err, "PATCH", path, hints...)
 	}
 }
 

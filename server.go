@@ -29,6 +29,7 @@ func NewServer(client *Client, dl *Downloader, opts ...server.ServerOption) *ser
 	registerSearchTools(srv, client)
 	registerAITools(srv, client)
 	registerBulkTools(srv, client)
+	registerCustomFieldsModifyTool(srv, client)
 	registerDocumentActionTools(srv, client)
 	registerSavedViewTools(srv, client)
 	registerShareLinkTools(srv, client)
@@ -51,7 +52,7 @@ const serverInstructions = `Paperless-ngx MCP server — manage documents and me
 - **Document Versions**: document_version_upload, document_version_list, document_version_label, document_version_delete, document_root, document_merge_as_versions
 - **AI**: document_ai_suggestions, document_chat (need AI on the server)
 - **Downloads**: document_download (fetch files, inline or disk), cleanup_downloads (remove downloaded files), document_page_image (render a page as a viewable image)
-- **Bulk Operations**: document_bulk_edit (metadata), document_selection_data, bulk_edit_objects
+- **Bulk Operations**: document_bulk_edit (metadata), document_custom_fields_modify (single custom fields), document_selection_data, bulk_edit_objects
 - **Editing Documents**: document_rotate, document_merge, document_merge_as_versions, document_edit_pdf, document_remove_password, document_reprocess, document_bulk_delete
 - **Tags**: tag_list, tag_get, tag_create, tag_update, tag_delete
 - **Correspondents**: correspondent_list, correspondent_get, correspondent_create, correspondent_update, correspondent_delete
@@ -94,7 +95,7 @@ Use custom_field_query parameter with a JSON filter expression on document_list.
 2. Review current metadata fields
 3. Update specific fields with document_update (only changed fields need to be sent)
 4. To clear a field, name it in clear (e.g., clear: ["correspondent"] removes the correspondent); a null value is ignored
-5. custom_fields in document_update replaces the whole set, so fields left out are removed. To add, change or remove a few custom fields, use document_bulk_edit modify_custom_fields with documents: [id], e.g. {"add_custom_fields": {"3": "INV-1"}, "remove_custom_fields": []}, and wait: true; other fields stay as they are
+5. custom_fields in document_update replaces the whole set, so fields left out are removed. To add, change or remove a few custom fields, use document_custom_fields_modify with documents: [id], e.g. set: {"3": "INV-1"}, and wait: true; other fields stay as they are
 
 ## Bulk Operations
 Use document_bulk_edit for metadata changes across multiple documents. Methods: set_correspondent, set_document_type, set_storage_path, add_tag, remove_tag, modify_tags, modify_custom_fields, set_permissions; its description lists each method's parameters. Run a manual workflow with workflow_run. bulk_edit_objects sets permissions on, or deletes, tags, correspondents, document types and storage paths (owner, permissions, merge and clear are its own parameters).

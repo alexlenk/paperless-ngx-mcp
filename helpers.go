@@ -121,7 +121,7 @@ func doRequest(resp *http.Response, err error, method, path string, hints ...api
 
 // doRequestBody is like doRequest but returns the raw response body for the
 // caller to use, or an error result for a failed request.
-func doRequestBody(resp *http.Response, err error, method, path string) ([]byte, *mcp.CallToolResult) {
+func doRequestBody(resp *http.Response, err error, method, path string, hints ...apiHint) ([]byte, *mcp.CallToolResult) {
 	if err != nil {
 		return nil, errResult(fmt.Sprintf("request failed: %s", err))
 	}
@@ -131,7 +131,7 @@ func doRequestBody(resp *http.Response, err error, method, path string) ([]byte,
 		return nil, errResult(fmt.Sprintf("read response: %s", readErr))
 	}
 	if resp.StatusCode >= 400 {
-		return nil, apiErrorResult(resp.StatusCode, body, method, path)
+		return nil, withAPIHints(apiErrorResult(resp.StatusCode, body, method, path), resp.StatusCode, body, hints)
 	}
 	return body, nil
 }
