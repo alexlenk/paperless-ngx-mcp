@@ -847,6 +847,17 @@ func TestPolicyMultiDocumentRules(t *testing.T) {
 		{"bulk_edit excluded", "/api/documents/bulk_edit/", map[string]any{"documents": []int{2}, "excluded_documents": []int{1}, "method": "set_correspondent", "parameters": map[string]any{"correspondent": 1}}, "selecting documents by filter (excluded_documents)"},
 		{"bulk_edit by id", "/api/documents/bulk_edit/", map[string]any{"documents": []int{2}, "method": "set_correspondent", "parameters": map[string]any{"correspondent": 1}}, ""},
 		{"storage path test", "/api/storage_paths/test/", map[string]any{"document": 2, "path": "{{ document.content }}"}, "testing storage paths is not allowed"},
+		{"share link full", "/api/share_links/", map[string]any{"document": 1, "file_version": "archive"}, ""},
+		{"share link metadata", "/api/share_links/", map[string]any{"document": 2}, "document 2 is not (tier: metadata)"},
+		{"share link untagged", "/api/share_links/", map[string]any{"document": 4}, "document 4 is not (tier: metadata)"},
+		{"share link string id", "/api/share_links/", map[string]any{"document": "2"}, "document 2 is not"},
+		{"share link without document", "/api/share_links/", map[string]any{}, "needs document"},
+		{"share link write to a link", "/api/share_links/5/", map[string]any{"document": 1}, "changing share links is not allowed"},
+		{"zone OCR on documents", "/api/documents/run_zone_ocr/", map[string]any{"documents": []int{1}}, "this document action is not allowed"},
+		{"zone OCR on a document", "/api/documents/1/run-zone-ocr/", map[string]any{"template": 1}, "running OCR templates is not allowed"},
+		{"OCR template create", "/api/ocr_templates/", map[string]any{"name": "x"}, "OCR templates are not allowed"},
+		{"OCR template test", "/api/ocr_templates/test-zone/", map[string]any{"document": 2}, "OCR templates are not allowed"},
+		{"unknown document action", "/api/documents/publish/", map[string]any{"documents": []int{1}}, "this document action is not allowed"},
 		{"share link bundle create", "/api/share_link_bundles/", map[string]any{"documents": []int{2}}, "share link bundles is not allowed"},
 		{"share link bundle rebuild", "/api/share_link_bundles/5/rebuild/", nil, "share link bundles is not allowed"},
 	} {
@@ -861,6 +872,34 @@ func TestPolicyMultiDocumentRules(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPolicyShareLinks(t *testing.T) {
+	fp := newFakePaperless(t)
+	c := fp.policyClient(t)
+	body := map[string]any{"document": docFull}
+	status, data := send(t, c, "POST", "/api/share_links/", body, "")
+	assertPassed(t, fp, status, data, "POST", "/api/share_links/")
+
+	// The tier is read again on every call.
+	fp.setTags(docFull, tagConfidential)
+	fp.resetLog()
+	status, data = send(t, c, "POST", "/api/share_links/", body, "")
+	assertBlocked(t, fp, status, data, "POST", "/api/share_links/", "document 1 is not (tier: metadata)")
+
+	// A trashed or unknown document (or a version id) is Paperless's own 404.
+	for _, id := range []int{docTrashed, 999} {
+		status, data = send(t, c, "POST", "/api/share_links/", map[string]any{"document": id}, "")
+		if status != http.StatusNotFound || fp.received("POST", "/api/share_links/") {
+			t.Errorf("share link for document %d: %d %s, want 404 before the POST", id, status, data)
+		}
+	}
+
+	// Taking a link away is always fine; changing one is not.
+	status, data = send(t, c, "DELETE", "/api/share_links/5/", nil, "")
+	assertPassed(t, fp, status, data, "DELETE", "/api/share_links/5/")
+	status, data = send(t, c, "PATCH", "/api/share_links/5/", map[string]any{"document": 1}, "")
+	assertBlocked(t, fp, status, data, "PATCH", "/api/share_links/5/", "changing share links is not allowed")
 }
 
 func TestPolicyShareLinkBundleReadsPass(t *testing.T) {
@@ -953,6 +992,20 @@ func TestPolicyClassificationRules(t *testing.T) {
 		{"patch ordinary field", "PATCH", "/api/custom_fields/203/", map[string]any{"name": "Abstract"}, ""},
 		{"patch protected field", "PATCH", "/api/custom_fields/201/", map[string]any{"extra_data": map[string]any{}}, "custom field 201 (AI privacy class) is protected"},
 		{"delete protected field", "DELETE", "/api/custom_fields/202/", nil, "custom field 202 (Privacy triggers) is protected"},
+
+		// Names of the policy's own tags and fields
+		{"create ordinary tag", "POST", "/api/tags/", map[string]any{"name": "dp:publication"}, ""},
+		{"create tag with policy name", "POST", "/api/tags/", map[string]any{"name": "dp:public"}, `the tag name "dp:public" is used by the policy filter`},
+		{"create tag, other case and spaces", "POST", "/api/tags/", map[string]any{"name": " DP:Public\n"}, `the tag name "dp:public"`},
+		{"create tag, separator characters", "POST", "/api/tags/", map[string]any{"name": "\x1cgpt-reset\x1f"}, `the tag name "gpt-reset"`},
+		{"create tag, name not a string", "POST", "/api/tags/", map[string]any{"name": []string{"dp:public"}}, "name must be a string"},
+		{"rename tag to policy name", "PATCH", "/api/tags/110/", map[string]any{"name": "dp:internal"}, `the tag name "dp:internal"`},
+		{"create ordinary field", "POST", "/api/custom_fields/", map[string]any{"name": "Privacy", "data_type": "string"}, ""},
+		{"create field with policy name", "POST", "/api/custom_fields/", map[string]any{"name": "ai privacy class", "data_type": "string"}, `the custom field name "AI privacy class"`},
+		{"rename field to policy name", "PUT", "/api/custom_fields/203/", map[string]any{"name": "Privacy triggers"}, `the custom field name "Privacy triggers"`},
+		{"tag may use a field's name", "POST", "/api/tags/", map[string]any{"name": "Privacy triggers"}, ""},
+		{"tag id in another spelling", "PATCH", "/api/tags/1_03/", map[string]any{"match": "x"}, "malformed"},
+		{"field id in another spelling", "DELETE", "/api/custom_fields/2_01/", nil, "malformed"},
 
 		// bulk_edit_objects
 		{"objects delete ordinary tag", "POST", "/api/bulk_edit_objects/", map[string]any{"object_type": "tags", "objects": []int{110}, "operation": "delete"}, ""},
@@ -1083,6 +1136,11 @@ func TestPolicyRouting(t *testing.T) {
 		{"dot segments", "/api/logs/../documents/2/download/", "malformed"},
 		{"encoded slash", "/api/documents/2%2Fdownload/", "characters the policy filter does not accept"},
 		{"format suffix", "/api/documents/2.json", "malformed"},
+		{"format suffix on a list", "/api/documents.json", "malformed"},
+		{"format suffix on a tag", "/api/tags/103.json", "malformed"},
+		{"document id with underscore", "/api/documents/1_0/", "this document action is not allowed"},
+		{"unknown document sub-path", "/api/documents/files/2/", "this document action is not allowed"},
+		{"OCR template page image", "/api/ocr_templates/document-page-image/2/1/", "OCR templates are not allowed"},
 		{"outside the API", "/share/abc/", "only the Paperless REST API"},
 		{"double slash", "/api//documents/2/download/", "malformed"},
 	} {
