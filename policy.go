@@ -29,6 +29,10 @@ const (
 	envPolicyRestrictedTags        = "PAPERLESS_MCP_POLICY_RESTRICTED_TAGS"
 	envPolicyProtectedTags         = "PAPERLESS_MCP_POLICY_PROTECTED_TAGS"
 	envPolicyProtectedCustomFields = "PAPERLESS_MCP_POLICY_PROTECTED_CUSTOM_FIELDS"
+	envPolicyRestrictedVisible     = "PAPERLESS_MCP_POLICY_RESTRICTED_VISIBLE"
+	envPolicyRestrictedTitles      = "PAPERLESS_MCP_POLICY_RESTRICTED_TITLES"
+	envPolicyRestrictedFields      = "PAPERLESS_MCP_POLICY_RESTRICTED_CUSTOM_FIELDS"
+	envPolicyRestrictedWritable    = "PAPERLESS_MCP_POLICY_RESTRICTED_WRITABLE_CUSTOM_FIELDS"
 )
 
 // policyDisabledLine is what the server logs at startup when the filter is off.
@@ -68,6 +72,12 @@ type policyConfig struct {
 	RestrictedTags        []string
 	ProtectedTags         []string
 	ProtectedCustomFields []string
+
+	// Restricted documents are shown in reduced form, see policy_restricted.go.
+	RestrictedVisible        bool
+	RestrictedTitles         bool
+	RestrictedFields         []string
+	RestrictedWritableFields []string
 }
 
 // loadPolicyConfig reads the PAPERLESS_MCP_POLICY_* variables. With the filter
@@ -75,13 +85,9 @@ type policyConfig struct {
 // tag lists must both be non-empty, so a half-configured filter fails closed.
 func loadPolicyConfig(getenv func(string) string) (policyConfig, error) {
 	var cfg policyConfig
-	switch v := strings.TrimSpace(getenv(envPolicyEnabled)); v {
-	case "", "false":
-		return cfg, nil
-	case "true":
-		cfg.Enabled = true
-	default:
-		return cfg, fmt.Errorf("%s must be true or false, got %q", envPolicyEnabled, v)
+	var err error
+	if cfg.Enabled, err = policyBool(getenv, envPolicyEnabled); err != nil || !cfg.Enabled {
+		return cfg, err
 	}
 
 	cfg.FullTags = splitPolicyNames(getenv(envPolicyFullTags))
@@ -96,7 +102,55 @@ func loadPolicyConfig(getenv func(string) string) (policyConfig, error) {
 	if len(cfg.MetadataTags) == 0 {
 		return cfg, fmt.Errorf("%s is true, so %s must name at least one tag", envPolicyEnabled, envPolicyMetadataTags)
 	}
-	return cfg, nil
+	err = cfg.loadRestricted(getenv)
+	return cfg, err
+}
+
+// loadRestricted reads the settings for visible restricted documents.
+func (cfg *policyConfig) loadRestricted(getenv func(string) string) error {
+	var err error
+	if cfg.RestrictedVisible, err = policyBool(getenv, envPolicyRestrictedVisible); err != nil {
+		return err
+	}
+	if cfg.RestrictedTitles, err = policyBool(getenv, envPolicyRestrictedTitles); err != nil {
+		return err
+	}
+	cfg.RestrictedFields = splitPolicyNames(getenv(envPolicyRestrictedFields))
+	cfg.RestrictedWritableFields = splitPolicyNames(getenv(envPolicyRestrictedWritable))
+	if !cfg.RestrictedVisible {
+		for name, set := range map[string]bool{
+			envPolicyRestrictedTitles:   cfg.RestrictedTitles,
+			envPolicyRestrictedFields:   len(cfg.RestrictedFields) > 0,
+			envPolicyRestrictedWritable: len(cfg.RestrictedWritableFields) > 0,
+		} {
+			if set {
+				return fmt.Errorf("%s has no effect unless %s is true", name, envPolicyRestrictedVisible)
+			}
+		}
+		return nil
+	}
+	if len(cfg.RestrictedTags) == 0 {
+		return fmt.Errorf("%s is true, so %s must name at least one tag", envPolicyRestrictedVisible, envPolicyRestrictedTags)
+	}
+	for _, name := range cfg.RestrictedWritableFields {
+		if slices.Contains(cfg.ProtectedCustomFields, name) {
+			return fmt.Errorf("custom field %q can't be in both %s and %s", name, envPolicyRestrictedWritable, envPolicyProtectedCustomFields)
+		}
+	}
+	return nil
+}
+
+// policyBool reads a true/false setting; blank, or a template an MCPB host
+// left unsubstituted, is false.
+func policyBool(getenv func(string) string, name string) (bool, error) {
+	switch v := strings.TrimSpace(getenv(name)); {
+	case v == "" || v == "false" || (name != envPolicyEnabled && strings.Contains(v, "${")):
+		return false, nil
+	case v == "true":
+		return true, nil
+	default:
+		return false, fmt.Errorf("%s must be true or false, got %q", name, v)
+	}
 }
 
 // splitPolicyNames splits a comma-separated list of names and trims each one.
@@ -133,6 +187,30 @@ type policy struct {
 	// names maps tag and custom field IDs to their configured names, for messages.
 	tagNames   map[int]string
 	fieldNames map[int]string
+	// restrictedView is nil unless restricted documents are visible.
+	restrictedView *restrictedView
+}
+
+// showRestricted switches on the reduced view of restricted documents.
+func (p *policy) showRestricted(titles bool, fields, writable []namedID) {
+	v := &restrictedView{titles: titles, fields: map[int]bool{}, names: map[string]bool{}, writable: map[int]bool{}}
+	for _, n := range slices.Concat(fields, writable) {
+		v.fields[n.ID] = true
+		v.names[n.Name] = true
+		p.fieldNames[n.ID] = n.Name
+	}
+	for _, n := range writable {
+		v.writable[n.ID] = true
+	}
+	p.restrictedView = v
+}
+
+// fixedField reports whether a custom field's definition may not be changed:
+// the protected fields, and those shown on restricted documents. Renaming one
+// of the latter and giving its name to another field would show that one after
+// the next start.
+func (p *policy) fixedField(id int) bool {
+	return p.protectedFields[id] || (p.restrictedView != nil && p.restrictedView.fields[id])
 }
 
 // newPolicy builds a policy from resolved tag and custom field IDs.
@@ -361,7 +439,7 @@ func configurePolicyRetry(ctx context.Context, getenv func(string) string, baseU
 
 	r := &policyResolver{base: base, baseURL: strings.TrimRight(baseURL, "/"), token: token,
 		retryFor: retryFor, retryDelay: policyRetryFirstDelay, logw: logw}
-	var full, metadata, restricted, protected, fields []namedID
+	var full, metadata, restricted, protected, fields, shown, writable []namedID
 	for _, step := range []struct {
 		names []string
 		kind  string
@@ -372,6 +450,8 @@ func configurePolicyRetry(ctx context.Context, getenv func(string) string, baseU
 		{cfg.RestrictedTags, "tag", &restricted},
 		{cfg.ProtectedTags, "tag", &protected},
 		{cfg.ProtectedCustomFields, "custom field", &fields},
+		{cfg.RestrictedFields, "custom field", &shown},
+		{cfg.RestrictedWritableFields, "custom field", &writable},
 	} {
 		for _, name := range step.names {
 			id, err := r.resolve(ctx, step.kind, name)
@@ -397,6 +477,11 @@ func configurePolicyRetry(ctx context.Context, getenv func(string) string, baseU
 	}
 
 	pol := newPolicy(full, metadata, restricted, protected, fields)
+	if cfg.RestrictedVisible {
+		pol.showRestricted(cfg.RestrictedTitles, shown, writable)
+		fmt.Fprintf(logw, "policy filter: restricted documents are visible in reduced form, titles: %t, custom fields: %s, writable custom fields: %s\n",
+			cfg.RestrictedTitles, formatNamedIDs(shown), formatNamedIDs(writable))
+	}
 	rt, err := newPolicyTransport(pol, base, baseURL)
 	if err != nil {
 		return nil, err

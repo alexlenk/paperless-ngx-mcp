@@ -103,6 +103,11 @@ func TestLoadPolicyConfigErrors(t *testing.T) {
 		{"only commas in full tags", map[string]string{envPolicyFullTags: " , ,"}, "PAPERLESS_MCP_POLICY_FULL_TAGS must name at least one tag"},
 		{"empty metadata tags", map[string]string{envPolicyMetadataTags: ""}, "PAPERLESS_MCP_POLICY_METADATA_TAGS must name at least one tag"},
 		{"unsubstituted metadata template", map[string]string{envPolicyMetadataTags: "${user_config.policy_metadata_tags}"}, "PAPERLESS_MCP_POLICY_METADATA_TAGS must name at least one tag"},
+		{"restricted visible not true/false", map[string]string{envPolicyRestrictedVisible: "on"}, "PAPERLESS_MCP_POLICY_RESTRICTED_VISIBLE must be true or false"},
+		{"restricted visible without tags", map[string]string{envPolicyRestrictedVisible: "true", envPolicyRestrictedTags: ""}, "PAPERLESS_MCP_POLICY_RESTRICTED_TAGS must name at least one tag"},
+		{"restricted fields without visible", map[string]string{envPolicyRestrictedFields: "Summary"}, "PAPERLESS_MCP_POLICY_RESTRICTED_CUSTOM_FIELDS has no effect unless"},
+		{"restricted titles without visible", map[string]string{envPolicyRestrictedTitles: "true"}, "PAPERLESS_MCP_POLICY_RESTRICTED_TITLES has no effect unless"},
+		{"writable field is protected", map[string]string{envPolicyRestrictedVisible: "true", envPolicyRestrictedWritable: "AI privacy class"}, `custom field "AI privacy class" can't be in both`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env := testPolicyEnv()

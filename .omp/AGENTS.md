@@ -11,6 +11,7 @@ MCP server for Paperless-ngx document management, built in Go.
 - `access.go` — Cloudflare Access JWT verification for `serve`
 - `policy.go` — Optional policy filter: config, name resolution, tiers, tag hierarchy
 - `policy_transport.go` — Policy filter RoundTripper: request and response rules
+- `policy_restricted.go` — Policy filter: optional reduced view of restricted documents
 - `helpers.go` — Shared helpers (errResult, jsonResult, doRequest, param helpers)
 - `cache.go` — In-memory TTL cache for metadata list endpoints
 - `tools_documents.go` — Document tool handlers (CRUD, notes, metadata, classifier suggestions, upload, email)

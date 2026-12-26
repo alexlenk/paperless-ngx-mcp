@@ -69,7 +69,7 @@ The server is configured entirely via environment variables:
 |----------|----------|-------------|
 | `PAPERLESS_URL` | yes | Base URL of the Paperless-ngx instance (e.g., `https://paperless.example.com`) |
 | `PAPERLESS_TOKEN` | yes | API authentication token |
-| `PAPERLESS_MCP_POLICY_ENABLED`, `PAPERLESS_MCP_POLICY_FULL_TAGS`, `PAPERLESS_MCP_POLICY_METADATA_TAGS`, `PAPERLESS_MCP_POLICY_RESTRICTED_TAGS`, `PAPERLESS_MCP_POLICY_PROTECTED_TAGS`, `PAPERLESS_MCP_POLICY_PROTECTED_CUSTOM_FIELDS` | no | Policy filter switch and its tag and custom field names; see [Policy Filter](#policy-filter). |
+| `PAPERLESS_MCP_POLICY_ENABLED`, `PAPERLESS_MCP_POLICY_FULL_TAGS`, `PAPERLESS_MCP_POLICY_METADATA_TAGS`, `PAPERLESS_MCP_POLICY_RESTRICTED_TAGS`, `PAPERLESS_MCP_POLICY_PROTECTED_TAGS`, `PAPERLESS_MCP_POLICY_PROTECTED_CUSTOM_FIELDS`, `PAPERLESS_MCP_POLICY_RESTRICTED_VISIBLE`, `PAPERLESS_MCP_POLICY_RESTRICTED_TITLES`, `PAPERLESS_MCP_POLICY_RESTRICTED_CUSTOM_FIELDS`, `PAPERLESS_MCP_POLICY_RESTRICTED_WRITABLE_CUSTOM_FIELDS` | no | Policy filter switch and its tag and custom field names; see [Policy Filter](#policy-filter). |
 | `PAPERLESS_MCP_AI_TIMEOUT` | no | Whole seconds (1 to 3600, default 300) that `document_ai_suggestions` and `document_chat` may take. Empty, or an unsubstituted MCPB `${...}` template, means the default; a whole-number float such as `300.0` is accepted; anything else fails startup (exit 1). |
 | `PAPERLESS_MCP_DOWNLOAD_DIR` | no | Directory for `document_download` disk saves. When set, downloads land here (or in a `dest_dir` subdirectory of it) with their real filenames, are never touched by `cleanup_downloads`, and remain after the server exits. When unset, downloads use a per-instance temp directory (`paperless-ngx-mcp-*` in the system temp dir) that is deleted with its contents on shutdown; see [Shutdown](#shutdown). |
 
@@ -127,13 +127,13 @@ SIGKILL can't be caught. A server killed that way (`kill -9`, the OOM killer, or
 
 ### Policy Filter
 
-An opt-in filter (`policy.go`, `policy_transport.go`) for agents that should work with the metadata of every document their Paperless user can see, but read the text and files only of some. Paperless can't express this itself: its permissions are per document and per object type, not per field. The filter is off unless `PAPERLESS_MCP_POLICY_ENABLED=true`; off, `NewClient` builds the client exactly as without it. User-facing documentation, including the Paperless permissions it relies on and what it does not stop, is in the README's "Policy filter" section.
+An opt-in filter (`policy.go`, `policy_transport.go`, `policy_restricted.go`) for agents that should work with the metadata of every document their Paperless user can see, but read the text and files only of some. Paperless can't express this itself: its permissions are per document and per object type, not per field. The filter is off unless `PAPERLESS_MCP_POLICY_ENABLED=true`; off, `NewClient` builds the client exactly as without it. User-facing documentation, including the Paperless permissions it relies on and what it does not stop, is in the README's "Policy filter" section.
 
 **Startup.** With the filter on, the full and metadata tag lists must be non-empty. Every configured name is resolved with `GET /api/tags/?name__iexact=…` or `GET /api/custom_fields/?name__iexact=…` and must match exactly one object with the exact, case-sensitive name; otherwise the server exits with an error. An error status from Paperless is reported with its usual cause (400: `PAPERLESS_ALLOWED_HOSTS`, 401: the token, 403: permissions, 406: the version), never with the response body. The resolved names and IDs are logged to stderr. Off, the server logs `policy filter: disabled`.
 
 **Enforcement.** The filter is installed as `http.Client.Transport`, so every request from every tool passes through it; tool handlers are unchanged. A blocked request is never sent; the transport answers 403 with `{"detail": "policy: <reason>"}`. Lookups (a document's tags, the tag hierarchy) go through the base transport with the request's credentials and are never cached. Requests to another origin than `PAPERLESS_URL` (for example after a redirect), outside `/api/`, or with encoded characters, dot segments or format suffixes in the path are refused.
 
-**Tiers.** From the document's tag IDs, deny wins: any restricted tag → restricted; any metadata tag → metadata; a full tag and neither of those → full; no tier tag → metadata. Restricted is treated like metadata.
+**Tiers.** From the document's tag IDs, deny wins: any restricted tag → restricted; any metadata tag → metadata; a full tag and neither of those → full; no tier tag → metadata. Restricted is treated like metadata unless rule 3 is switched on.
 
 **Rule 1: no text outside the full tier.**
 
@@ -153,7 +153,7 @@ An opt-in filter (`policy.go`, `policy_transport.go`) for agents that should wor
 | `/api/ocr_templates/` (any method), `POST /api/documents/run_zone_ocr/`, `/api/documents/{id}/run-zone-ocr/` (paperless-ngx 3.6) | always blocked: they return document text or write it into custom fields |
 | any other write to `/api/documents/<action>/`, and any path there that could be a document ID in another spelling | always blocked |
 
-Responses: in every 2xx JSON response, each object with an integer `id` and a `content` or `__search_hit__` key is a document. Its tier comes from its `tags`, or from a batch lookup (`GET /api/documents/?id__in=…&fields=id,tags`) when the response has no tags; documents the lookup doesn't return are metadata. Outside the full tier, `content` and `__search_hit__.highlights` are removed (`score`, `rank` and `note_highlights` stay), and `Content-Length` is updated. A 2xx JSON body that doesn't parse is blocked. Search, `more_like_id` and the `content` filter are not restricted: they may match metadata-tier documents, and `search_autocomplete` suggests words from their text; both are accepted and documented.
+Responses: in every 2xx JSON response, each object with an integer `id` and a `content` or `__search_hit__` key is a document. Its tier comes from its `tags`, or from a batch lookup (`GET /api/documents/?id__in=…&fields=id,tags`) when the response has no tags; documents the lookup doesn't return are metadata. Outside the full tier, `content` and `__search_hit__.highlights` are removed (`score`, `rank` and `note_highlights` stay), and `Content-Length` is updated. In responses of `/api/share_links/`, `/api/share_link_bundles/` and `/api/documents/{id}/share_links/`, `slug` is removed (and `slug_hidden` set) unless every document the link serves is in the full tier. A 2xx JSON body that doesn't parse is blocked. Search, `more_like_id` and the `content` filter are not restricted: they may match metadata-tier documents, and `search_autocomplete` suggests words from their text; both are accepted and documented.
 
 **Rule 2: the classification is read-only.** Protected tags are the full, metadata and restricted tags plus `PAPERLESS_MCP_POLICY_PROTECTED_TAGS`; protected fields are `PAPERLESS_MCP_POLICY_PROTECTED_CUSTOM_FIELDS`.
 
@@ -171,6 +171,18 @@ Responses: in every 2xx JSON response, each object with an integer `id` and a `c
 | `POST /api/bulk_edit_objects/` | `operation` is `set_permissions`, or `object_type` is `tags` and `objects` contains a protected tag or a parent of one, or selects `all` |
 
 Request bodies that should be JSON (or multipart for uploads) but don't parse are blocked. Everything else passes; Paperless's permissions decide.
+
+**Rule 3 (optional): restricted documents in reduced form.** On with `PAPERLESS_MCP_POLICY_RESTRICTED_VISIBLE=true`, for a user that may view restricted documents. "Shown fields" are `…_RESTRICTED_CUSTOM_FIELDS` plus `…_RESTRICTED_WRITABLE_CUSTOM_FIELDS`. A document whose tier can't be read counts as restricted.
+
+| Where | Rule |
+|---|---|
+| Responses | documents are found by place (`/api/documents/` and `/api/trash/` results, `/api/documents/{id}/`) as well as by key. A restricted one keeps only `id`, `created`, `added`, `deleted_at`, `correspondent`, `document_type`, `tags`, the shown `custom_fields` and, with `…_RESTRICTED_TITLES`, `title`; `restricted: true` is added. Restricted entries of `duplicate_documents` are dropped. |
+| `GET /api/documents/` | if any parameter isn't known to depend only on shown keys (`custom_field_query` is parsed), the restricted tag IDs are added to `tags__id__none` and the response gets `restricted_excluded: true`. Paperless intersects search results with these filters, so counts are covered. `has_duplicates`, and `more_like_id` of a restricted document, are blocked. |
+| `GET /api/search/` | `documents` is replaced by the result of a list request without restricted documents, and `total` corrected: the endpoint returns at most three, so dropping a restricted hit would show that it matched. |
+| `/api/search/autocomplete/`, `…/ai_suggestions/`, writes to `/api/trash/`, `selection_data` by filter | blocked |
+| `…/metadata/`, `…/notes/`, `…/share_links/` and writes on a restricted document (a version ID is mapped to its document); `bulk_edit`, `rotate`, `reprocess`, `delete`, `selection_data` naming one or an unknown ID | blocked, except `bulk_edit` `modify_custom_fields` that touches only writable fields |
+| custom field writes on any document, uploads included | blocked if they add or remove a document link to a restricted document in a field that isn't writable (Paperless writes the link into both documents) |
+| `PATCH`/`PUT`/`DELETE` `/api/custom_fields/{id}/` | shown fields are treated like protected ones |
 
 ## MCP Tools
 
@@ -1008,6 +1020,10 @@ Mirrors tasks-mcp release:
         "PAPERLESS_MCP_POLICY_RESTRICTED_TAGS": "${user_config.policy_restricted_tags}",
         "PAPERLESS_MCP_POLICY_PROTECTED_TAGS": "${user_config.policy_protected_tags}",
         "PAPERLESS_MCP_POLICY_PROTECTED_CUSTOM_FIELDS": "${user_config.policy_protected_custom_fields}",
+        "PAPERLESS_MCP_POLICY_RESTRICTED_VISIBLE": "${user_config.policy_restricted_visible}",
+        "PAPERLESS_MCP_POLICY_RESTRICTED_TITLES": "${user_config.policy_restricted_titles}",
+        "PAPERLESS_MCP_POLICY_RESTRICTED_CUSTOM_FIELDS": "${user_config.policy_restricted_custom_fields}",
+        "PAPERLESS_MCP_POLICY_RESTRICTED_WRITABLE_CUSTOM_FIELDS": "${user_config.policy_restricted_writable_custom_fields}",
         "PAPERLESS_MCP_AI_TIMEOUT": "${user_config.ai_timeout}"
       },
       "platform_overrides": {

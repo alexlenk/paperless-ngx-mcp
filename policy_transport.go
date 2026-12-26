@@ -82,6 +82,20 @@ func (t *policyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 
 	out := req.Clone(req.Context())
+	excluded := false
+	if t.pol.restrictedView != nil && len(segs) > 0 {
+		if resp, err := t.checkRestricted(req, segs, body); err != nil || resp != nil {
+			return resp, err
+		}
+		if len(segs) == 1 && segs[0] == "documents" && !isWriteMethod(req.Method) {
+			query, ex, resp, err := t.restrictList(req)
+			if err != nil || resp != nil {
+				return resp, err
+			}
+			out.URL.RawQuery = query
+			excluded = ex
+		}
+	}
 	if body != nil {
 		out.Body = io.NopCloser(bytes.NewReader(body))
 		out.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
@@ -91,7 +105,7 @@ func (t *policyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	return t.filterResponse(req, resp)
+	return t.filterResponse(req, segs, resp, excluded)
 }
 
 // route checks that req goes to the configured Paperless API and returns its
@@ -446,6 +460,7 @@ func (t *policyTransport) checkUpload(req *http.Request, body []byte) (*http.Res
 		return t.block(req, "document uploads must be multipart/form-data"), nil
 	}
 	var tags []int
+	links := linkChanges{}
 	reader := multipart.NewReader(bytes.NewReader(body), params["boundary"])
 	for {
 		part, err := reader.NextPart()
@@ -486,6 +501,15 @@ func (t *policyTransport) checkUpload(req *http.Request, body []byte) (*http.Res
 				return t.block(req, "custom field %s is protected and may not be set on upload", t.pol.fieldLabel(id)), nil
 			}
 		}
+		if t.pol.restrictedView != nil {
+			set, _ := customFieldsSet(v)
+			for id, value := range set {
+				links.add(id, nil, value, t.pol.restrictedView)
+			}
+		}
+	}
+	if resp, err := t.checkLinks(req, links); err != nil || resp != nil {
+		return resp, err
 	}
 	return t.checkTagsAdded(req, tags)
 }
@@ -598,7 +622,7 @@ func (t *policyTransport) checkCustomFieldWrite(req *http.Request, rest []string
 		if !ok {
 			return t.block(req, "the request path is malformed")
 		}
-		if t.pol.protectedFields[id] {
+		if t.pol.fixedField(id) {
 			return t.block(req, "custom field %s is protected and may not be changed or deleted", t.pol.fieldLabel(id))
 		}
 	}
@@ -677,8 +701,10 @@ func (t *policyTransport) checkBulkEditObjects(req *http.Request, body []byte) (
 
 // filterResponse removes document text from 2xx JSON responses: for every
 // document outside the full tier, the "content" key and the search
-// highlights built from content. Other responses pass unchanged.
-func (t *policyTransport) filterResponse(req *http.Request, resp *http.Response) (*http.Response, error) {
+// highlights built from content, and the slugs of share links. With restricted
+// documents visible it also reduces those (excluded: the request was changed to
+// leave them out). Other responses pass unchanged.
+func (t *policyTransport) filterResponse(req *http.Request, segs []string, resp *http.Response, excluded bool) (*http.Response, error) {
 	if resp.StatusCode < 200 || resp.StatusCode > 299 || !isJSONContentType(resp.Header.Get("Content-Type")) {
 		return resp, nil
 	}
@@ -696,12 +722,19 @@ func (t *policyTransport) filterResponse(req *http.Request, resp *http.Response)
 		return t.block(req, "the response from Paperless could not be checked"), nil
 	}
 
-	docs := collectDocuments(v, nil)
-	if len(docs) == 0 {
-		resp.Body = io.NopCloser(bytes.NewReader(body))
-		return resp, nil
+	changed, blocked, err := t.hideShareLinks(req, segs, v)
+	if err != nil || blocked != nil {
+		return blocked, err
+	}
+	if t.pol.restrictedView != nil {
+		hidden, blocked, err := t.hideRestricted(req, segs, v, excluded)
+		if err != nil || blocked != nil {
+			return blocked, err
+		}
+		changed = changed || hidden
 	}
 
+	docs := collectDocuments(v, nil)
 	tiers := make([]tier, len(docs))
 	var missing []int
 	for i, doc := range docs {
@@ -726,7 +759,6 @@ func (t *policyTransport) filterResponse(req *http.Request, resp *http.Response)
 		}
 	}
 
-	changed := false
 	for i, doc := range docs {
 		if tiers[i] == tierFull {
 			continue
@@ -825,35 +857,126 @@ func (t *policyTransport) lookupDocument(req *http.Request, id int, withCustomFi
 // the lookup does not return are absent from the map, which callers read as
 // the metadata tier.
 func (t *policyTransport) lookupTiers(req *http.Request, ids []int) (map[int]tier, *http.Response, error) {
-	tiers := map[int]tier{}
+	states, resp, err := t.lookupStates(req, ids, false)
+	if err != nil || resp != nil {
+		return nil, resp, err
+	}
+	tiers := make(map[int]tier, len(states))
+	for id, state := range states {
+		tiers[id] = t.pol.tierOf(state.tags)
+	}
+	return tiers, nil, nil
+}
+
+// lookupStates fetches the tags (and custom fields when asked) of several
+// documents in batches. Documents the lookup does not return, such as trashed
+// ones and file versions, are absent from the map.
+func (t *policyTransport) lookupStates(req *http.Request, ids []int, withCustomFields bool) (map[int]*documentState, *http.Response, error) {
+	fields := "id,tags"
+	if withCustomFields {
+		fields += ",custom_fields"
+	}
+	states := map[int]*documentState{}
 	unique := slices.Compact(slices.Sorted(slices.Values(ids)))
 	for chunk := range slices.Chunk(unique, lookupChunkSize) {
-		params := url.Values{
+		status, _, body, err := t.get(req, "/api/documents/", url.Values{
 			"id__in":    {joinIntsComma(chunk)},
-			"fields":    {"id,tags"},
+			"fields":    {fields},
 			"page_size": {strconv.Itoa(len(chunk))},
-		}
-		status, _, body, err := t.get(req, "/api/documents/", params)
+		})
 		if err != nil {
 			return nil, nil, err
 		}
 		if status != http.StatusOK {
 			return nil, t.block(req, "could not determine the tier of documents in the response (lookup status %d)", status), nil
 		}
-		var page struct {
-			Results []struct {
-				ID   int   `json:"id"`
-				Tags []int `json:"tags"`
-			} `json:"results"`
-		}
-		if err := json.Unmarshal(body, &page); err != nil {
+		unreadable := func() (map[int]*documentState, *http.Response, error) {
 			return nil, t.block(req, "could not determine the tier of documents in the response"), nil
 		}
-		for _, r := range page.Results {
-			tiers[r.ID] = t.pol.tierOf(r.Tags)
+		v, err := decodeJSON(body)
+		page, ok := v.(map[string]any)
+		if err != nil || !ok {
+			return unreadable()
+		}
+		results, _ := page["results"].([]any)
+		for _, r := range results {
+			obj, _ := r.(map[string]any)
+			id, okID := asInt(obj["id"])
+			tags, okTags := asIntList(obj["tags"])
+			if !okID || !okTags {
+				return unreadable()
+			}
+			states[id] = &documentState{tags: tags, customFields: obj["custom_fields"]}
 		}
 	}
-	return tiers, nil, nil
+	return states, nil, nil
+}
+
+// hideShareLinks removes the slug of every share link (or bundle) that serves
+// a document outside the full tier: with the slug anyone can open the file.
+func (t *policyTransport) hideShareLinks(req *http.Request, segs []string, v any) (changed bool, blocked *http.Response, err error) {
+	switch {
+	case len(segs) > 0 && (segs[0] == "share_links" || segs[0] == "share_link_bundles"):
+	case len(segs) == 3 && segs[0] == "documents" && segs[2] == "share_links":
+	default:
+		return false, nil, nil
+	}
+	items := []any{v}
+	if list, ok := v.([]any); ok {
+		items = list
+	} else if obj, ok := v.(map[string]any); ok {
+		if results, ok := obj["results"].([]any); ok {
+			items = results
+		}
+	}
+	served := func(link map[string]any) []int {
+		if id, ok := asInt(link["document"]); ok {
+			return []int{id}
+		}
+		ids, _ := asIntList(link["documents"])
+		return ids
+	}
+	tiers := map[int]tier{}
+	for _, item := range items {
+		link, _ := item.(map[string]any)
+		for _, id := range served(link) {
+			tiers[id] = tierMetadata
+		}
+	}
+	found, blocked, err := t.lookupTiers(req, sortedKeys(tiers))
+	if err != nil || blocked != nil {
+		return false, blocked, err
+	}
+	for id := range tiers {
+		tr, ok := found[id]
+		if !ok {
+			// A link can serve a single file version.
+			state, _, err := t.lookupRoot(req, id)
+			if err != nil {
+				return false, nil, err
+			}
+			if state != nil {
+				tr = t.pol.tierOf(state.tags)
+			}
+		}
+		tiers[id] = tr
+	}
+	for _, item := range items {
+		link, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if _, has := link["slug"]; !has {
+			continue
+		}
+		ids := served(link)
+		if len(ids) == 0 || slices.ContainsFunc(ids, func(id int) bool { return tiers[id] != tierFull }) {
+			delete(link, "slug")
+			link["slug_hidden"] = "policy: a served document is outside the full tier"
+			changed = true
+		}
+	}
+	return changed, nil, nil
 }
 
 // maxTagPages bounds the tag hierarchy lookup.

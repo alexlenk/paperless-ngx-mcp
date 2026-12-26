@@ -55,6 +55,7 @@ type fakeDoc struct {
 	Content      string
 	CustomFields []map[string]any
 	Deleted      bool
+	Extra        map[string]any // further keys of the document
 }
 
 // fakePaperless is an in-memory Paperless-ngx API with enough behaviour for
@@ -68,7 +69,8 @@ type fakePaperless struct {
 	docs   map[int]*fakeDoc
 	tags   map[int]fakeTag
 	fields map[int]string
-	log    []string // "METHOD /path?query" of every request received
+	log    []string       // "METHOD /path?query" of every request received
+	gets   map[string]any // fixed answers to GET by path
 }
 
 func newFakePaperless(t *testing.T) *fakePaperless {
@@ -175,6 +177,7 @@ func (fp *fakePaperless) docJSON(d *fakeDoc, fields string) map[string]any {
 	if d.Deleted {
 		m["deleted_at"] = "2026-11-01T00:00:00Z"
 	}
+	maps.Copy(m, d.Extra)
 	if fields != "" {
 		keep := strings.Split(fields, ",")
 		for k := range m {
@@ -204,6 +207,10 @@ func (fp *fakePaperless) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	q := r.URL.Query()
 	path := r.URL.Path
+	if v, ok := fp.gets[path]; ok && r.Method == http.MethodGet {
+		fp.writeJSON(w, http.StatusOK, v)
+		return
+	}
 
 	if m := fakeDocPath.FindStringSubmatch(path); m != nil {
 		id, _ := strconv.Atoi(m[1])
@@ -372,6 +379,16 @@ func (fp *fakePaperless) serveDocumentList(w http.ResponseWriter, q url.Values) 
 			continue
 		}
 		if more != 0 && d.ID == more {
+			continue
+		}
+		if slices.ContainsFunc(strings.Split(q.Get("tags__id__none"), ","), func(s string) bool {
+			id, _ := strconv.Atoi(s)
+			return slices.Contains(d.Tags, id)
+		}) {
+			continue
+		}
+		if !strings.Contains(strings.ToLower(d.Content), strings.ToLower(q.Get("text"))) ||
+			!strings.Contains(strings.ToLower(d.Title), strings.ToLower(q.Get("title__icontains"))) {
 			continue
 		}
 		doc := fp.docJSON(d, q.Get("fields"))
@@ -1328,6 +1345,9 @@ func mustRequest(t *testing.T, u string) *http.Request {
 // later are called too without changes here.
 func leakArgs(tool mcp.Tool, doc int, uploadFile string) map[string]any {
 	args := map[string]any{}
+	if tool.Name == "task_wait" {
+		args["timeout"] = 1 // the default would wait a minute for the fake task
+	}
 	for _, name := range tool.InputSchema.Required {
 		schema, _ := tool.InputSchema.Properties[name].(map[string]any)
 		if enum, ok := schema["enum"].([]string); ok && len(enum) > 0 {
