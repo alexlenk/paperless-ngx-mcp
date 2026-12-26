@@ -130,7 +130,7 @@ Metadata is everything except the text: title, correspondent, document type, tag
 
 Files of trashed documents, and files requested by the ID of an older document version, are blocked in every tier: the tier lookup can't see those documents, so the request gets Paperless's 404.
 
-Regardless of tier it blocks `document_email`, `storage_path_test` (storage path templates can read the text), the file operations that move content between documents (`merge`, `split`, `delete_pages`, `edit_pdf`, `remove_password`, merging as versions), Paperless's built-in AI chat, bulk downloads that are not an explicit list of full-tier documents, and creating or changing share link bundles. It also refuses document actions that select documents by filter instead of by ID (`all: true`, `filters` or `excluded_documents` on `document_bulk_edit`, `document_rotate`, `document_reprocess`, `document_bulk_delete`, `workflow_run` and bulk downloads), since it can only check the documents a request names; `document_selection_data` still accepts them, as it returns metadata counts only.
+Regardless of tier it blocks `document_email`, `storage_path_test` (storage path templates can read the text), the file operations that move content between documents (`merge`, `split`, `delete_pages`, `edit_pdf`, `remove_password`, merging as versions), Paperless's built-in AI chat, bulk downloads that are not an explicit list of full-tier documents, creating a share link for a document outside the full tier, creating or changing share link bundles, OCR templates and zone OCR (Paperless 3.6), and any document action it doesn't know. It also refuses document actions that select documents by filter instead of by ID (`all: true`, `filters` or `excluded_documents` on `document_bulk_edit`, `document_rotate`, `document_reprocess`, `document_bulk_delete`, `workflow_run` and bulk downloads), since it can only check the documents a request names; `document_selection_data` still accepts them, as it returns metadata counts only.
 
 ### The classification is read-only
 
@@ -138,6 +138,7 @@ The tier tags, the further protected tags and the protected custom fields can't 
 
 - `document_update`, `document_bulk_edit` and `document_upload` may not add or remove a protected tag, or set, change or remove a protected custom field. Re-sending a document's current protected tags and fields unchanged is fine. `custom_fields` in `document_update` replaces all of a document's custom fields, so protected fields must be included with their current values.
 - Protected tags and custom fields may not be renamed, re-matched or deleted (`tag_update`, `tag_delete`, `custom_field_update`, `custom_field_delete`, `bulk_edit_objects`).
+- No other tag or custom field may be given a configured name, by creating or renaming one. A second tag with that name would stop the server at its next start.
 - Nested tags count: Paperless adds a tag's parents along with it, removes a tag's children along with it, and deletes a tag's children along with it. So the agent may not add a tag that sits below a protected tag, remove a tag that has a protected tag below it, create or move a tag below a protected tag, or change or delete a parent of a protected tag.
 - `document_update` may not change a document's owner or permissions or use `remove_inbox_tags`, and `document_bulk_edit` may not use `set_permissions` or `run_workflow`. `bulk_edit_objects` may not set permissions.
 - `document_bulk_edit` methods the filter doesn't know are blocked, so methods added by later Paperless versions fail closed.
@@ -149,7 +150,8 @@ A blocked request is never sent to Paperless. The tool returns status 403 with a
 - **Search matches the text.** Full-text search (`document_list` with `query`, `search_global`), `more_like_id` and the `content` filter of `document_list` match the text of metadata-tier documents; only the text itself is removed from the results. Repeated `content` filter queries can confirm a guessed phrase. This is intended: finding the right document is allowed.
 - **Autocomplete returns words from the text.** `search_autocomplete` suggests words from the full-text index of every document the user can see, including words from metadata-tier documents.
 - **Custom field values and notes are not filtered.** Keeping sensitive values out of them (for example out of an AI-written summary) is up to whatever writes them.
-- **Workflows, storage paths, mail rules, share links, users, groups and app config are not filtered.** Paperless's own permissions must keep the agent from changing them (see below).
+- **Existing share links are listed.** `share_link_list` and `document_share_links` show the links that already exist on documents of every tier, and whoever has a link can open the file without a login. The filter only stops new ones outside the full tier.
+- **Workflows, storage paths, mail rules, users, groups and app config are not filtered.** Paperless's own permissions must keep the agent from changing them (see below).
 
 ### Configuration
 
@@ -162,7 +164,7 @@ A blocked request is never sent to Paperless. The tool returns status 403 with a
 | `PAPERLESS_MCP_POLICY_PROTECTED_TAGS` | empty | Further tag names the agent may never add, remove, rename, re-match or delete, such as tags that trigger re-classification. The tier tags are always protected. |
 | `PAPERLESS_MCP_POLICY_PROTECTED_CUSTOM_FIELDS` | empty | Custom field names the agent may never set, change, remove, rename or delete. |
 
-Names are trimmed and must match exactly, including case. At startup the server looks up every name in Paperless and stops with an error if a name matches no object or more than one, or if Paperless can't be reached. It then logs the resolved IDs, one line per list:
+Names are trimmed and must match exactly, including case. At startup the server looks up every name in Paperless and stops with an error if a name matches no object or more than one, or if Paperless can't be reached. Status 400 here usually means that the host in `PAPERLESS_URL` (for example a Docker service name) is missing from Paperless's `PAPERLESS_ALLOWED_HOSTS`. It then logs the resolved IDs, one line per list:
 
 ```
 policy filter: enabled
@@ -198,7 +200,7 @@ The filter relies on Paperless permissions for everything it doesn't filter. Set
 
 Keep the server's binary and configuration where the agent can't edit them; otherwise the agent could switch the filter off.
 
-The rules were checked against Paperless-ngx 3.4.2. Re-check them when upgrading Paperless.
+The rules were checked against the source of Paperless-ngx 3.5.0, 3.5.1 and 3.6.3, not on a live server of each version. Re-check them when upgrading Paperless.
 
 ## HTTP mode (`serve`)
 
@@ -268,7 +270,8 @@ secrets:
 
 Publish no ports: cloudflared connects outbound, and only it talks to `paperless-mcp`. Give the tunnel exactly one public hostname, pointing at `paperless-mcp`, and none for Paperless itself.
 
-- `serve` looks up the policy filter's tag and field names in Paperless before it listens. If Paperless isn't reachable yet (for example right after a reboot), it waits and retries for up to 2 minutes, logging each attempt; a wrong token or tag name stops it at once. `depends_on` on the Paperless service still helps with the start order.
+- `serve` looks up the policy filter's tag and field names in Paperless before it listens. If Paperless isn't reachable yet (for example right after a reboot), it waits and retries for up to 2 minutes, logging each attempt; a wrong token or tag name stops it at once. `depends_on` on the Paperless service still helps with the start order, best with `condition: service_healthy`.
+- Paperless must accept the host name in `PAPERLESS_URL`. Once `PAPERLESS_ALLOWED_HOSTS` or `PAPERLESS_URL` is set on the Paperless service, it refuses other names, so list `<paperless service>` in its `PAPERLESS_ALLOWED_HOSTS`; otherwise every request gets a 400 and `serve` stops at startup.
 - The cloudflared image runs as UID 65532, so `tunnel_token.txt` must be readable by that user.
 
 ## Tools
@@ -321,7 +324,7 @@ PDF rendering happens in-process via [go-pdfium](https://github.com/klippa-app/g
 `search_autocomplete`, `search_global`, `statistics`
 
 ### Bulk Operations
-`document_bulk_edit` (metadata methods), `document_selection_data`, `bulk_edit_objects`
+`document_bulk_edit` (metadata methods), `document_custom_fields_modify`, `document_selection_data`, `bulk_edit_objects`
 
 ### Editing Documents
 `document_rotate`, `document_merge`, `document_edit_pdf` (split, drop, reorder or rotate pages), `document_remove_password`, `document_reprocess`, `document_bulk_delete`
@@ -397,6 +400,12 @@ v0.9.2 changes:
 - `document_update`'s `custom_fields` replaces the whole set; the descriptions and instructions now point to `document_bulk_edit` `modify_custom_fields` for changing a few fields.
 
 Next release:
+- New `document_custom_fields_modify`: sets or removes single custom fields on the documents you list and leaves the others alone. It is `document_bulk_edit`'s `modify_custom_fields` on its own, so `serve` can offer it (`PAPERLESS_MCP_TOOLS`) without the other bulk methods.
+- `tag_create` takes `no_owner: true` to create a tag every user with tag permissions can see, and its description warns that the default `auto` matching may assign the tag to new documents.
+- A 403 "Insufficient permissions." for custom fields now explains that a document link needs change permission on every linked document.
+- Policy filter: share links can be created only for full-tier documents; a tag or custom field can't be given a configured policy name; OCR templates and zone OCR of paperless-ngx 3.6, and document actions the filter doesn't know, are blocked.
+- `serve`: the instructions name the offered tools, tool descriptions say which tools they mention aren't offered, and the audit log also records document IDs sent as a native array.
+- A failed policy lookup at startup names the usual cause, such as a host missing from `PAPERLESS_ALLOWED_HOSTS`.
 - `document_email` sends the latest version's file for a root document id, as `document_download` does; before, it sent the original (oldest) one. `latest_version: false` restores that; a version id still sends that version.
 - `notes_count` in `document_list` results is now always present, 0 when a document has no notes.
 - `document_get` takes `include_permissions: true` to return the permissions object (view and change users and groups) in place of `user_can_change` and `is_shared_by_requester`.
