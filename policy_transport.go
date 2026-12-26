@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"mime"
 	"mime/multipart"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 // policyTransport is the http.RoundTripper that enforces the policy filter.
@@ -115,7 +117,10 @@ func (t *policyTransport) route(req *http.Request) ([]string, string) {
 	}
 	segs := strings.Split(rest, "/")
 	for _, s := range segs {
-		if s == "" || s == "." || s == ".." {
+		// A dot can also start a DRF format suffix ("616.json"), which would
+		// slip past the endpoint and ID matches below. Only log names may
+		// contain one.
+		if s == "" || s == "." || s == ".." || (strings.Contains(s, ".") && segs[0] != "logs") {
 			return nil, "the request path is malformed"
 		}
 	}
@@ -140,15 +145,13 @@ func (t *policyTransport) checkRequest(req *http.Request, segs []string, body []
 		case len(segs) >= 2 && write:
 			id, ok := parseID(segs[1])
 			if !ok {
-				return nil, nil
+				return t.block(req, "the request path is malformed"), nil
 			}
 			return t.checkTagWrite(req, id, body)
 		}
 	case "custom_fields":
-		if len(segs) >= 2 && write {
-			if id, ok := parseID(segs[1]); ok && t.pol.protectedFields[id] {
-				return t.block(req, "custom field %s is protected and may not be changed or deleted", t.pol.fieldLabel(id)), nil
-			}
+		if write {
+			return t.checkCustomFieldWrite(req, segs[1:], body), nil
 		}
 	case "bulk_edit_objects":
 		if write {
@@ -162,6 +165,15 @@ func (t *policyTransport) checkRequest(req *http.Request, segs []string, body []
 		if write {
 			return t.block(req, "creating or changing share link bundles is not allowed"), nil
 		}
+	case "share_links":
+		// Deleting a link only takes access away.
+		if write && req.Method != http.MethodDelete {
+			return t.checkShareLinkWrite(req, len(segs) == 1, body)
+		}
+	case "ocr_templates":
+		// Paperless 3.6+: the test and page image actions return document
+		// text, and a template writes it into titles and custom fields.
+		return t.block(req, "OCR templates are not allowed: they read document text"), nil
 	}
 	return nil, nil
 }
@@ -171,14 +183,6 @@ func (t *policyTransport) checkDocuments(req *http.Request, rest []string, body 
 	if len(rest) == 0 {
 		return nil, nil
 	}
-	for _, s := range rest {
-		// DRF format suffixes ("616.json") would otherwise slip past the
-		// numeric document ID match.
-		if strings.Contains(s, ".") {
-			return t.block(req, "the request path is malformed"), nil
-		}
-	}
-
 	id, isDoc := parseID(rest[0])
 	if !isDoc {
 		if resp := t.checkSelection(req, rest[0], body); resp != nil {
@@ -197,6 +201,15 @@ func (t *policyTransport) checkDocuments(req *http.Request, rest []string, body 
 			return t.checkBulkEdit(req, body)
 		case "post_document":
 			return t.checkUpload(req, body)
+		case "rotate", "reprocess", "delete", "selection_data":
+			return nil, nil
+		}
+		// Anything else, such as run_zone_ocr of Paperless 3.6+ (it writes
+		// document text into custom fields, protected ones included), may
+		// only be read, and only if it can't be a document in a spelling
+		// parseID doesn't know.
+		if isWriteMethod(req.Method) || len(rest) > 1 || strings.ContainsAny(rest[0], "0123456789") {
+			return t.block(req, "this document action is not allowed by the policy filter"), nil
 		}
 		return nil, nil
 	}
@@ -219,6 +232,8 @@ func (t *policyTransport) checkDocuments(req *http.Request, rest []string, body 
 		return nil, nil
 	case "email":
 		return t.block(req, "emailing documents is not allowed"), nil
+	case "run-zone-ocr":
+		return t.block(req, "running OCR templates is not allowed: they can write protected custom fields"), nil
 	}
 	// download, preview, thumb, history, suggestions, ai_suggestions and any
 	// action not named above: only the full tier.
@@ -521,6 +536,9 @@ func (t *policyTransport) checkTagWrite(req *http.Request, id int, body []byte) 
 			}
 			hasParent = true
 		}
+		if resp := t.checkNewName(req, obj, "tag", t.pol.tagNames); resp != nil {
+			return resp, nil
+		}
 	}
 	if id == 0 && !hasParent {
 		return nil, nil
@@ -537,6 +555,84 @@ func (t *policyTransport) checkTagWrite(req *http.Request, id int, body []byte) 
 		if p, found := firstProtected(h.withAncestors([]int{parent}), t.pol.protectedTags); found {
 			return t.block(req, "tags may not be placed under protected tag %s", t.pol.tagLabel(p)), nil
 		}
+	}
+	return nil, nil
+}
+
+// checkNewName blocks giving a tag or custom field the name of a configured
+// one. Tag names are only unique per owner, so Paperless would accept it. The
+// filter works on the IDs it resolved at startup, so access wouldn't change,
+// but the name would be ambiguous at the next start and stop the server.
+func (t *policyTransport) checkNewName(req *http.Request, obj map[string]any, kind string, reserved map[int]string) *http.Response {
+	v, has := obj["name"]
+	if !has {
+		return nil
+	}
+	name, ok := v.(string)
+	if !ok {
+		return t.block(req, "name must be a string")
+	}
+	name = trimName(name)
+	for _, id := range sortedKeys(reserved) {
+		if strings.EqualFold(name, reserved[id]) {
+			return t.block(req, "the %s name %q is used by the policy filter and may not be given to another %s", kind, reserved[id], kind)
+		}
+	}
+	return nil
+}
+
+// trimName trims what Paperless trims from a name (Python's str.strip, which
+// also strips the separators U+001C to U+001F).
+func trimName(name string) string {
+	return strings.TrimFunc(name, func(r rune) bool {
+		return unicode.IsSpace(r) || (r >= 0x1c && r <= 0x1f)
+	})
+}
+
+// checkCustomFieldWrite applies the rules to creating (rest is empty),
+// changing or deleting a custom field: protected fields may not be changed or
+// deleted, and no other field may take their name.
+func (t *policyTransport) checkCustomFieldWrite(req *http.Request, rest []string, body []byte) *http.Response {
+	if len(rest) > 0 {
+		id, ok := parseID(rest[0])
+		if !ok {
+			return t.block(req, "the request path is malformed")
+		}
+		if t.pol.protectedFields[id] {
+			return t.block(req, "custom field %s is protected and may not be changed or deleted", t.pol.fieldLabel(id))
+		}
+	}
+	if req.Method == http.MethodDelete {
+		return nil
+	}
+	obj, ok := t.jsonObject(req, body)
+	if !ok {
+		return t.block(req, "the request body must be a JSON object")
+	}
+	return t.checkNewName(req, obj, "custom field", t.pol.fieldNames)
+}
+
+// checkShareLinkWrite lets a share link be created only for a document in the
+// full tier: the link serves the file to anyone, without a login. Paperless
+// can't change existing links, so any other write is refused.
+func (t *policyTransport) checkShareLinkWrite(req *http.Request, create bool, body []byte) (*http.Response, error) {
+	if !create || req.Method != http.MethodPost {
+		return t.block(req, "changing share links is not allowed"), nil
+	}
+	obj, ok := t.jsonObject(req, body)
+	if !ok {
+		return t.block(req, "the request body must be a JSON object"), nil
+	}
+	id, ok := asInt(obj["document"])
+	if !ok {
+		return t.block(req, "a share link needs document as a document ID"), nil
+	}
+	state, resp, err := t.lookupDocument(req, id, false)
+	if err != nil || resp != nil {
+		return resp, err
+	}
+	if tr := t.pol.tierOf(state.tags); tr != tierFull {
+		return t.block(req, "share links are only allowed for documents in the full tier; document %d is not (tier: %s)", id, tr), nil
 	}
 	return nil, nil
 }
@@ -917,11 +1013,6 @@ func joinIntsComma(ids []int) string {
 	return strings.Join(parts, ",")
 }
 
-func sortedKeys(set map[int]bool) []int {
-	keys := make([]int, 0, len(set))
-	for k := range set {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	return keys
+func sortedKeys[V any](m map[int]V) []int {
+	return slices.Sorted(maps.Keys(m))
 }

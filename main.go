@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"os"
@@ -91,7 +92,7 @@ func mcpCmd() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("create downloader: %w", err)
 			}
-			defer os.RemoveAll(dl.Dir())
+			defer removeDownloadDir(dl.Dir(), cmd.ErrOrStderr())
 
 			aiTimeout, err := aiTimeoutFromEnv(os.Getenv("PAPERLESS_MCP_AI_TIMEOUT"))
 			if err != nil {
@@ -118,6 +119,15 @@ func mcpCmd() *cobra.Command {
 
 	cmd.Flags().IntVar(&downloadConcurrency, "download-concurrency", 5, "Max parallel document downloads")
 	return cmd
+}
+
+// removeDownloadDir deletes the temp download dir at shutdown. A failure
+// leaves downloaded documents on disk, so it is reported to stderr (stdout is
+// the JSON-RPC stream); it doesn't change the exit status.
+func removeDownloadDir(dir string, stderr io.Writer) {
+	if err := os.RemoveAll(dir); err != nil {
+		fmt.Fprintf(stderr, "couldn't delete the temp download directory %s, delete it by hand: %s\n", dir, err)
+	}
 }
 
 // maxAITimeoutSeconds bounds PAPERLESS_MCP_AI_TIMEOUT.

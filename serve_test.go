@@ -204,8 +204,75 @@ func TestServeInstructionsMentionRemoteMode(t *testing.T) {
 		t.Fatalf("initialize: %d %v", status, out)
 	}
 	instructions, _ := out["result"].(map[string]any)["instructions"].(string)
-	if !strings.Contains(instructions, "## Remote (HTTP) Mode") || !strings.Contains(instructions, "## Tool Categories") {
+	if !strings.Contains(instructions, "## Remote (HTTP) Mode") || !strings.Contains(instructions, "## Pagination") {
 		t.Errorf("instructions lack the remote note or the base text:\n%s", instructions)
+	}
+}
+
+// TestServeTextsMatchOfferedTools covers issue #10: the instructions and tool
+// descriptions must not send an agent to a tool serve doesn't offer.
+func TestServeTextsMatchOfferedTools(t *testing.T) {
+	f := newServeFixtureWithTools(t, []string{"document_update", "document_get"})
+	_, out := f.rpc(t, f.access.token(t, nil), "initialize", map[string]any{
+		"protocolVersion": "2025-06-18", "capabilities": map[string]any{},
+		"clientInfo": map[string]any{"name": "test", "version": "1"},
+	})
+	instructions, _ := out["result"].(map[string]any)["instructions"].(string)
+	if !strings.Contains(instructions, "This server offers only: document_update, document_get.") || strings.Contains(instructions, "## Tool Categories") {
+		t.Errorf("instructions don't name the offered tools, or still list all of them:\n%s", instructions)
+	}
+
+	describe := func(f *serveFixture, name string) string {
+		_, out := f.rpc(t, f.access.token(t, nil), "tools/list", map[string]any{})
+		for _, tool := range out["result"].(map[string]any)["tools"].([]any) {
+			if m := tool.(map[string]any); m["name"] == name {
+				return m["description"].(string)
+			}
+		}
+		t.Fatalf("%s is not offered", name)
+		return ""
+	}
+	desc := describe(f, "document_update")
+	_, note, found := strings.Cut(desc, "Not available on this server: ")
+	if !found || !strings.Contains(note, "document_custom_fields_modify") || strings.Contains(note, "document_get") {
+		t.Errorf("document_update note = %q, want it to name document_custom_fields_modify", note)
+	}
+
+	f = newServeFixtureWithTools(t, []string{"document_update", "document_custom_fields_modify"})
+	if _, note, _ := strings.Cut(describe(f, "document_update"), "Not available on this server: "); strings.Contains(note, "document_custom_fields_modify") {
+		t.Errorf("an offered tool is called not available: %q", note)
+	}
+}
+
+// TestServeCustomFieldsModify runs the tool over HTTP with the policy on.
+func TestServeCustomFieldsModify(t *testing.T) {
+	f := newServeFixtureWithTools(t, []string{"document_custom_fields_modify"})
+	docs := []int{docMetadata}
+	_, raw := f.call(t, "document_custom_fields_modify", map[string]any{"documents": docs, "set": map[string]any{fmt.Sprint(fieldSummary): "x"}})
+	if bytes.Contains(raw, []byte("policy:")) || !f.fp.received("POST", "/api/documents/bulk_edit/") {
+		t.Errorf("ordinary field was refused: %s", raw)
+	}
+	f.fp.resetLog()
+	for _, args := range []map[string]any{
+		{"documents": docs, "set": map[string]any{fmt.Sprint(fieldPrivacyClass): "public"}},
+		{"documents": docs, "set": map[string]any{" 0" + fmt.Sprint(fieldPrivacyClass): "public"}},
+		{"documents": docs, "remove": []int{fieldTriggers}},
+	} {
+		if _, raw := f.call(t, "document_custom_fields_modify", args); !bytes.Contains(raw, []byte("is protected")) {
+			t.Errorf("%v: %s, want a refusal", args, raw)
+		}
+	}
+	if f.fp.received("POST", "/api/documents/bulk_edit/") {
+		t.Error("a change to a protected field reached Paperless")
+	}
+	for i, line := range f.auditLines(t) {
+		want := "refused_by_policy"
+		if i == 0 {
+			want = "ok"
+		}
+		if ids, _ := line["documents"].([]any); line["result"] != want || len(ids) != 1 {
+			t.Errorf("audit line %d = %v, want %s with one document", i, line, want)
+		}
 	}
 }
 
@@ -520,6 +587,9 @@ func TestAuditDocumentIDs(t *testing.T) {
 		{"document_get", map[string]any{"id": "+1"}, []int{1}},
 		{"document_download", map[string]any{"ids": "[1, 2, 2]"}, []int{1, 2}},
 		{"document_bulk_edit", map[string]any{"documents": "[3.0]", "method": "add_tag"}, []int{3}},
+		// Native arrays are accepted by the tools too.
+		{"document_bulk_edit", map[string]any{"documents": []any{float64(3), float64(4)}, "method": "add_tag"}, []int{3, 4}},
+		{"document_custom_fields_modify", map[string]any{"documents": []any{float64(5)}}, []int{5}},
 		{"document_list", map[string]any{"more_like_id": float64(9), "query": "tax"}, []int{9}},
 		{"share_link_create", map[string]any{"document": float64(5)}, []int{5}},
 		{"storage_path_test", map[string]any{"document_id": float64(7), "path": "x"}, []int{7}},

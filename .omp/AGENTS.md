@@ -21,6 +21,7 @@ MCP server for Paperless-ngx document management, built in Go.
 - `tools_document_types.go` — Document type tool handlers
 - `tools_storage_paths.go` — Storage path tool handlers
 - `tools_custom_fields.go` — Custom field tool handlers
+- `tools_custom_fields_modify.go` — `document_custom_fields_modify` and the document link 403 hint
 - `tools_search.go` — Search and statistics tool handlers
 - `tools_ai.go` — AI tool handlers (`document_ai_suggestions`, `document_chat`), on the client's long-request path
 - `tools_bulk.go` — Bulk operation tool handlers

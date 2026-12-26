@@ -7,10 +7,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -49,7 +52,7 @@ var shutdownTimeout = 10 * time.Second
 const remoteInstructions = `
 
 ## Remote (HTTP) Mode
-This server runs over HTTP. document_download returns file content inline only (no disk downloads, no dest_dir, no cleanup_downloads), and document_upload is not available. The policy filter is on: documents outside the full tier show metadata only, and blocked calls return errors starting with "policy:".`
+This server runs over HTTP. document_download returns file content inline only (no disk downloads, no dest_dir, no cleanup_downloads), and document_upload is not available. The policy filter is on: documents outside the full tier show metadata only, and blocked calls return errors starting with "policy:". When you create a tag for the user (tag_create), pass no_owner: true so that they can see it, and matching_algorithm: none unless they want paperless-ngx to assign it to new documents.`
 
 func serveCmd() *cobra.Command {
 	var downloadConcurrency int
@@ -185,7 +188,7 @@ func newRemoteMCPServer(client *Client, downloadConcurrency int, allowed []strin
 	if len(allowed) == 0 {
 		return nil, fmt.Errorf("serve requires %s: a comma-separated list of the tools to offer", envTools)
 	}
-	srv := remoteToolSet(client, downloadConcurrency, logger)
+	srv := remoteToolSet(client, downloadConcurrency, logger, allowed...)
 	offered := srv.ListTools()
 	keep := map[string]bool{}
 	var unknown []string
@@ -206,7 +209,57 @@ func newRemoteMCPServer(client *Client, downloadConcurrency int, allowed []strin
 		}
 	}
 	srv.DeleteTools(drop...)
+	noteMissingTools(srv, append(drop, toolsNotRemote...))
 	return srv, nil
+}
+
+// toolsNotRemote are the tools serve never offers: document_upload would read
+// a path on the server (in a container that includes /proc/self/environ,
+// which holds PAPERLESS_TOKEN), and disk downloads land where no remote
+// client can read them.
+var toolsNotRemote = []string{"document_upload", "cleanup_downloads"}
+
+// toolNamePattern matches words that can be tool names. Every tool but
+// statistics has an underscore, and that one is also a plain word.
+var toolNamePattern = regexp.MustCompile(`[a-z]+(?:_[a-z]+)+`)
+
+// noteMissingTools adds a note to every tool whose description or parameters
+// mention a tool that isn't offered, so an agent doesn't try to call it.
+func noteMissingTools(srv *server.MCPServer, missing []string) {
+	for name, tool := range srv.ListTools() {
+		schema, err := json.Marshal(tool.Tool)
+		if err != nil {
+			continue // can't happen: the schema is sent to clients as JSON
+		}
+		mentioned := map[string]bool{}
+		for _, word := range toolNamePattern.FindAllString(string(schema), -1) {
+			if word != name && slices.Contains(missing, word) {
+				mentioned[word] = true
+			}
+		}
+		if len(mentioned) == 0 {
+			continue
+		}
+		noted := tool.Tool
+		noted.Description += " Not available on this server: " + strings.Join(slices.Sorted(maps.Keys(mentioned)), ", ") + "."
+		srv.AddTool(noted, tool.Handler)
+	}
+}
+
+// remoteServerInstructions are the server instructions for serve mode. The
+// overview of all tools gives way to the list of the offered ones.
+func remoteServerInstructions(tools []string) string {
+	text := serverInstructions
+	if len(tools) > 0 {
+		const start, end = "## Tool Categories\n", "\n## Pagination"
+		before, rest, okStart := strings.Cut(text, start)
+		_, after, okEnd := strings.Cut(rest, end)
+		if okStart && okEnd {
+			text = before + "## Tools\nThis server offers only: " + strings.Join(tools, ", ") +
+				". The text below covers all of paperless-ngx-mcp and also mentions tools that are not offered here; don't call those.\n" + end + after
+		}
+	}
+	return text + remoteInstructions
 }
 
 // checkRemoteTools validates a tool allowlist without contacting Paperless,
@@ -219,20 +272,17 @@ func checkRemoteTools(allowed []string) error {
 
 // remoteToolSet is NewServer for serve mode: the same tools, minus the ones
 // that read or write the server's own disk, with an audit log of every tool
-// call.
-func remoteToolSet(client *Client, downloadConcurrency int, logger *slog.Logger) *server.MCPServer {
+// call. allowed, if given, is the allowlist the instructions name.
+func remoteToolSet(client *Client, downloadConcurrency int, logger *slog.Logger, allowed ...string) *server.MCPServer {
 	// Inline downloads only use the concurrency limit; no directory is created,
 	// so the container's root filesystem can stay read-only.
 	dl := &Downloader{concurrency: downloadConcurrency, files: map[string]struct{}{}}
 	srv := NewServer(client, dl,
-		server.WithInstructions(serverInstructions+remoteInstructions),
+		server.WithInstructions(remoteServerInstructions(allowed)),
 		server.WithToolHandlerMiddleware(auditMiddleware(logger)),
 	)
 
-	// document_upload would read a path on the server (in a container that
-	// includes /proc/self/environ, which holds PAPERLESS_TOKEN). Disk downloads
-	// land where no remote client can read them.
-	srv.DeleteTools("document_upload", "cleanup_downloads", "document_download")
+	srv.DeleteTools(append([]string{"document_download"}, toolsNotRemote...)...)
 	inline := handleDocumentDownload(client, dl)
 	srv.AddTool(
 		mcp.NewTool("document_download",
@@ -430,13 +480,14 @@ func auditDocumentIDs(request mcp.CallToolRequest) []int {
 		}
 	}
 	for _, key := range lists {
-		s, ok := args[key].(string)
-		if !ok {
+		// A native array, or the same as JSON text.
+		text, err := getJSONArgText(request, key)
+		if err != nil {
 			continue
 		}
 		// Floats as well: bulk tools pass the list to Paperless as given.
 		var list []float64
-		if json.Unmarshal([]byte(s), &list) == nil {
+		if json.Unmarshal([]byte(text), &list) == nil {
 			for _, n := range list {
 				add(int(n))
 			}

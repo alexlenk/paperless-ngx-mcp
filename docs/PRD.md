@@ -85,6 +85,8 @@ A host that exits while a tool call is in flight closes the server's stdout as w
 
 Only the first signal starts a graceful shutdown; later signals get the default action. If shutdown stalls, for example because a response write blocks when the host stops reading stdout without closing it, a second SIGINT, SIGTERM or SIGHUP ends the process immediately without deleting the temp directory.
 
+If the temp directory can't be deleted, the server writes one line to stderr naming the directory and the error; the exit status stays 0.
+
 SIGKILL can't be caught. A server killed that way (`kill -9`, the OOM killer, or a host that escalates to SIGKILL when shutdown outlasts its grace period), or by a second signal during shutdown, leaves its temp directory behind, and the server doesn't remove it later. Delete leftover `paperless-ngx-mcp-*` directories from the system temp dir while no server is running. Files in `PAPERLESS_MCP_DOWNLOAD_DIR` are never removed.
 
 ### Exit Status
@@ -116,7 +118,7 @@ SIGKILL can't be caught. A server killed that way (`kill -9`, the OOM killer, or
 - **Startup retry**: `serve` resolves the policy names with retries while Paperless is unreachable (connection errors, `502`/`503`/`504`), for up to 2 minutes with pauses growing from 1 s to 10 s, so it survives starting before Paperless. Any other answer (wrong token, unknown or ambiguous name) fails at once. `mcp` does not retry: the MCP host is waiting for it.
 - **Mandatory settings**: `PAPERLESS_MCP_ACCESS_TEAM_DOMAIN`, `PAPERLESS_MCP_ACCESS_AUD`, `PAPERLESS_MCP_ALLOWED_EMAILS`, `PAPERLESS_MCP_TOOLS`, and an enabled, valid policy filter. Without them `serve` exits with an error before listening. `PAPERLESS_MCP_HTTP_ADDR` sets the listen address (default `:8080`).
 - **Tool allowlist**: `PAPERLESS_MCP_TOOLS` names the tools `serve` offers; all others are removed from the server, so they are neither listed nor callable. Names are checked before any network call; one that is not a tool `serve` offers (including the removed file tools) stops startup.
-- **Tool set**: as stdio, except `document_upload` (reads a server path; in a container that reaches `/proc/self/environ`, which holds the token) and `cleanup_downloads` are removed, and `document_download` is inline-only. No download directory is created. The server instructions gain a "Remote (HTTP) Mode" note.
+- **Tool set**: as stdio, except `document_upload` (reads a server path; in a container that reaches `/proc/self/environ`, which holds the token) and `cleanup_downloads` are removed, and `document_download` is inline-only. No download directory is created. The server instructions name the offered tools in place of the overview of all tools and gain a "Remote (HTTP) Mode" note, and a tool description or parameter that mentions a tool that isn't offered gets a "Not available on this server" note.
 - **Audit log**: a tool-handler middleware writes one JSON line per call to stdout (email, tool, document IDs from the arguments parsed the way the tools parse them, result `ok` / `refused_by_policy` / `partly_refused_by_policy` / `error`, policy block count, duration). The policy transport counts its blocks on the call's context. No other argument values and no result data are logged.
 - **Endpoint methods**: only `POST /mcp` is served (`405` otherwise, after the Access check). The optional server-to-client `GET` stream is not offered: no tool sends server-initiated messages, and in mcp-go a stateless `GET` would register a long-lived session that later requests join, and keep shutdown waiting.
 - **Health**: `GET /healthz` answers `ok` without authentication; the `healthcheck` subcommand calls it, since the distroless image has no shell or curl. The image itself is unchanged; the README's Compose example runs `serve` as UID 65532.
@@ -127,7 +129,7 @@ SIGKILL can't be caught. A server killed that way (`kill -9`, the OOM killer, or
 
 An opt-in filter (`policy.go`, `policy_transport.go`) for agents that should work with the metadata of every document their Paperless user can see, but read the text and files only of some. Paperless can't express this itself: its permissions are per document and per object type, not per field. The filter is off unless `PAPERLESS_MCP_POLICY_ENABLED=true`; off, `NewClient` builds the client exactly as without it. User-facing documentation, including the Paperless permissions it relies on and what it does not stop, is in the README's "Policy filter" section.
 
-**Startup.** With the filter on, the full and metadata tag lists must be non-empty. Every configured name is resolved with `GET /api/tags/?name__iexact=…` or `GET /api/custom_fields/?name__iexact=…` and must match exactly one object with the exact, case-sensitive name; otherwise the server exits with an error. The resolved names and IDs are logged to stderr. Off, the server logs `policy filter: disabled`.
+**Startup.** With the filter on, the full and metadata tag lists must be non-empty. Every configured name is resolved with `GET /api/tags/?name__iexact=…` or `GET /api/custom_fields/?name__iexact=…` and must match exactly one object with the exact, case-sensitive name; otherwise the server exits with an error. An error status from Paperless is reported with its usual cause (400: `PAPERLESS_ALLOWED_HOSTS`, 401: the token, 403: permissions, 406: the version), never with the response body. The resolved names and IDs are logged to stderr. Off, the server logs `policy filter: disabled`.
 
 **Enforcement.** The filter is installed as `http.Client.Transport`, so every request from every tool passes through it; tool handlers are unchanged. A blocked request is never sent; the transport answers 403 with `{"detail": "policy: <reason>"}`. Lookups (a document's tags, the tag hierarchy) go through the base transport with the request's credentials and are never cached. Requests to another origin than `PAPERLESS_URL` (for example after a redirect), outside `/api/`, or with encoded characters, dot segments or format suffixes in the path are refused.
 
@@ -147,6 +149,9 @@ An opt-in filter (`policy.go`, `policy_transport.go`) for agents that should wor
 | `/api/documents/rotate/`, `/reprocess/`, `/delete/`; `bulk_edit` `rotate`, `reprocess`, `delete` | pass |
 | `POST /api/storage_paths/test/` | always blocked (templates receive `document.content`) |
 | writes to `/api/share_link_bundles/` | always blocked |
+| `POST /api/share_links/` | only for a full-tier `document` (tier looked up uncached; a 404 from the lookup, also for version IDs, is passed through). `DELETE` passes, other writes are blocked |
+| `/api/ocr_templates/` (any method), `POST /api/documents/run_zone_ocr/`, `/api/documents/{id}/run-zone-ocr/` (paperless-ngx 3.6) | always blocked: they return document text or write it into custom fields |
+| any other write to `/api/documents/<action>/`, and any path there that could be a document ID in another spelling | always blocked |
 
 Responses: in every 2xx JSON response, each object with an integer `id` and a `content` or `__search_hit__` key is a document. Its tier comes from its `tags`, or from a batch lookup (`GET /api/documents/?id__in=…&fields=id,tags`) when the response has no tags; documents the lookup doesn't return are metadata. Outside the full tier, `content` and `__search_hit__.highlights` are removed (`score`, `rank` and `note_highlights` stay), and `Content-Length` is updated. A 2xx JSON body that doesn't parse is blocked. Search, `more_like_id` and the `content` filter are not restricted: they may match metadata-tier documents, and `search_autocomplete` suggests words from their text; both are accepted and documented.
 
@@ -161,8 +166,8 @@ Responses: in every 2xx JSON response, each object with an integer `id` and a `c
 | `bulk_edit` `modify_custom_fields` | `add_custom_fields` or `remove_custom_fields` (list or object form) references a protected field |
 | `bulk_edit` `set_permissions`, `run_workflow`, or any method not named in these tables | always |
 | `POST /api/documents/post_document/` | form field `tags` (with ancestors) or `custom_fields` references a protected tag or field |
-| `POST /api/tags/`, `PATCH`/`PUT`/`DELETE` `/api/tags/{id}/` | the tag is protected or a parent of a protected tag, or `parent` is a protected tag or below one |
-| `PATCH`/`PUT`/`DELETE` `/api/custom_fields/{id}/` | the field is protected |
+| `POST /api/tags/`, `PATCH`/`PUT`/`DELETE` `/api/tags/{id}/` | the tag is protected or a parent of a protected tag, or `parent` is a protected tag or below one, or `name` is one of the configured tag names (whitespace and case aside) |
+| `POST /api/custom_fields/`, `PATCH`/`PUT`/`DELETE` `/api/custom_fields/{id}/` | the field is protected, or `name` is one of the configured field names (whitespace and case aside) |
 | `POST /api/bulk_edit_objects/` | `operation` is `set_permissions`, or `object_type` is `tags` and `objects` contains a protected tag or a parent of one, or selects `all` |
 
 Request bodies that should be JSON (or multipart for uploads) but don't parse are blocked. Everything else passes; Paperless's permissions decide.
@@ -187,7 +192,7 @@ Tools are organized into tiers. Tier 1 (document-centric) tools are implemented 
 | `document_next_asn` | GET | `/api/documents/next_asn/` | Get next archive serial number |
 | `document_share_links` | GET | `/api/documents/{id}/share_links/` | List share links for a document |
 | `document_history` | GET | `/api/documents/{id}/history/` | Get audit trail for a document |
-| `document_email` | POST | `/api/documents/email/` | Email one or more documents. `use_archive_version` (default true) sends the archived PDF where one exists; false sends the uploaded file |
+| `document_email` | POST | `/api/documents/email/` | Email one or more documents. `use_archive_version` (default true) sends the archived PDF where one exists; false sends the uploaded file. A root id sends the latest version's file: paperless-ngx attaches the file of exactly the id given, so the tool looks up each id's versions first and names the versions it sent in the reply. `latest_version` false sends the ids as given; a version id always sends that version |
 | `document_download` | GET | `/api/documents/{id}/download/` | Download document files to disk or inline (images as viewable MCP image content) |
 | `document_page_image` | GET | `/api/documents/{id}/download/` | Render a document page (or region) as a viewable image |
 | `cleanup_downloads` | — | — | Clean up downloaded document files |
@@ -262,7 +267,7 @@ By default each document's `content` (OCR text) is truncated to a snippet (defau
 | tags | array or JSON string | no | Array of tag IDs; replaces the document's tags. Each tag also brings its ancestors. Removing a tag also removes its descendants, even ones still listed, except a newly added tag and its ancestors (so adding a child keeps its parent) |
 | archive_serial_number | integer | no | Archive serial number |
 | owner | integer | no | Owner user ID |
-| custom_fields | array or JSON string | no | Array of `{field, value}`; replaces all of the document's custom fields (fields left out are removed). To change only some, use `document_bulk_edit` `modify_custom_fields` with `documents: [id]` |
+| custom_fields | array or JSON string | no | Array of `{field, value}`; replaces all of the document's custom fields (fields left out are removed). To change only some, use `document_custom_fields_modify` with `documents: [id]` |
 | clear | array of strings | no | Fields to clear (sent as null): `correspondent`, `document_type`, `storage_path`, `archive_serial_number`, `owner`. A `null` value is ignored (see Null Values) |
 | version | integer | no | Version id whose content to change; refused unless `content` is given or cleared. Other fields still change the root |
 
@@ -288,7 +293,7 @@ By default each document's `content` (OCR text) is truncated to a snippet (defau
 
 ##### document_download
 
-Downloads one or more document files. By default, files are saved to disk and file paths are returned: to a per-instance temp directory, or to `PAPERLESS_MCP_DOWNLOAD_DIR` when configured (optionally into a `dest_dir` subdirectory of it). Saved files keep the document's real filename (sanitised, de-duplicated with a numeric suffix on collision). Set `content=true` to return file content inline instead: image files (PNG, JPEG, WebP, GIF) come back as MCP image content blocks the model can see, subject to the image size discipline (longest edge ≤ 1568 px, oversized images downscaled and re-encoded as JPEG); other types come back as base64 in the JSON summary. Files are downloaded in parallel with configurable concurrency (default 5, override with `--download-concurrency` CLI flag). Returns mixed results: each document ID gets either a successful result or an error message.
+Downloads one or more document files. By default, files are saved to disk and file paths are returned: to a per-instance temp directory, or to `PAPERLESS_MCP_DOWNLOAD_DIR` when configured (optionally into a `dest_dir` subdirectory of it). Saved files keep the document's real filename (sanitised, de-duplicated with a numeric suffix on collision). While a download runs, its data goes to a hidden `.paperless-ngx-mcp-*.part` file in the same directory, which is renamed once complete, so a server killed mid-download never leaves a truncated file under the real name. A leftover `.part` file in `PAPERLESS_MCP_DOWNLOAD_DIR` is safe to delete once no download is running. Set `content=true` to return file content inline instead: image files (PNG, JPEG, WebP, GIF) come back as MCP image content blocks the model can see, subject to the image size discipline (longest edge ≤ 1568 px, oversized images downscaled and re-encoded as JPEG); other types come back as base64 in the JSON summary. Files are downloaded in parallel with configurable concurrency (default 5, override with `--download-concurrency` CLI flag). Returns mixed results: each document ID gets either a successful result or an error message.
 
 **Parameters:**
 
@@ -303,7 +308,7 @@ Downloads one or more document files. By default, files are saved to disk and fi
 
 ##### document_page_image
 
-Renders one page of a document as an image the model can see. This is the tool for reading documents whose OCR `content` is missing or garbled (handwriting, bad scans, stamps, diagrams). PDFs are rasterized in-process by PDFium compiled to WebAssembly (via `go-pdfium`/wazero — pure Go, no cgo, no external binaries). Documents whose archived file is itself an image are served directly as a single page. The optional `region` re-renders the page at a higher resolution computed from the region size before cropping, so small areas (a phone number, a dollar amount) come back at high effective DPI rather than as an upscaled blur.
+Renders one page of a document as an image the model can see. This is the tool for reading documents whose OCR `content` is missing or garbled (handwriting, bad scans, stamps, diagrams). PDFs are rasterized in-process by PDFium compiled to WebAssembly (via `go-pdfium`/wazero — pure Go, no cgo, no external binaries). The PDFium sandbox has no filesystem mounts (documents are passed as bytes), and its stdout goes to stderr, since the server's stdout is the JSON-RPC stream. Documents whose archived file is itself an image are served directly as a single page. The optional `region` re-renders the page at a higher resolution computed from the region size before cropping, so small areas (a phone number, a dollar amount) come back at high effective DPI rather than as an upscaled blur.
 
 Output follows the image size discipline: longest edge capped at 1568 px, grayscale JPEG (quality 80) by default, downscale-and-retry if the encoded image exceeds ~1.5 MB.
 
@@ -362,9 +367,10 @@ A root document holds the metadata; each version has its own file, content and p
 | Tool | Method | Endpoint | Description |
 |------|--------|----------|-------------|
 | `document_bulk_edit` | POST | `/api/documents/bulk_edit/` | Bulk edit document metadata |
+| `document_custom_fields_modify` | POST | `/api/documents/bulk_edit/` | Set or remove single custom fields on explicit documents (`modify_custom_fields` only) |
 | `document_selection_data` | POST | `/api/documents/selection_data/` | Get per-object document counts for a selection (objects with zero matching documents are omitted; no total) |
 
-Both take a selection: `documents`, or `all: true` with `filters` and `excluded_documents` (see Selecting Documents by Filter).
+`document_bulk_edit` and `document_selection_data` take a selection: `documents`, or `all: true` with `filters` and `excluded_documents` (see Selecting Documents by Filter).
 
 ##### document_bulk_edit
 
@@ -378,6 +384,21 @@ Both take a selection: `documents`, or `all: true` with `filters` and `excluded_
 | wait, timeout | boolean, integer | no | See Waiting for Tasks |
 
 **Returns:** `{result, task_id}`. The file methods paperless-ngx still accepts as deprecated `bulk_edit` methods (`rotate`, `merge`, `split`, `delete_pages`, `edit_pdf`, `remove_password`, `reprocess`, `delete`), and `run_workflow`, are refused with an error naming the replacement tool (below, or `workflow_run`); nothing is sent.
+
+##### document_custom_fields_modify
+
+`document_bulk_edit`'s `modify_custom_fields` as a tool of its own, so that `serve` can offer it without the rest of `document_bulk_edit`. It takes explicit documents only.
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|------|------|----------|-------------|
+| documents | array or JSON string | yes | Document IDs, each once; `all`, `filters` and `excluded_documents` are refused |
+| set | object or JSON string | one of set, remove | Custom field id to new value; other fields stay as they are, `null` is a field without a value |
+| remove | array or JSON string | one of set, remove | Custom field IDs to remove. A field may not be in both |
+| wait, timeout | boolean, number | no | See Waiting for Tasks |
+
+**Returns:** The queued task's id, or its outcome with `wait: true`. The policy filter's `modify_custom_fields` rule applies.
 
 #### Editing Documents
 
@@ -434,8 +455,9 @@ Permissions (a 403 says only "Insufficient permissions"; superusers skip them; a
 | match | string | no | Match pattern |
 | is_insensitive | boolean | no | Case-insensitive matching |
 | parent | integer | no | Parent tag ID for hierarchy |
+| no_owner | boolean | no | Create the tag without an owner (sends `owner: null`), so every user with tag permissions can see it. Default false: paperless-ngx makes the API user the owner, and other non-admin users can't see the tag |
 
-**Returns:** Created tag object.
+**Returns:** Created tag object. The description tells agents to pass `matching_algorithm: none` for one-off tags, since `auto` lets the classifier assign the tag to new documents.
 
 #### Correspondents
 
@@ -819,6 +841,7 @@ paperless-ngx-mcp/
 ├── tools_document_types.go # Document type tool handlers
 ├── tools_storage_paths.go  # Storage path tool handlers
 ├── tools_custom_fields.go  # Custom field tool handlers
+├── tools_custom_fields_modify.go # document_custom_fields_modify
 ├── tools_search.go         # Search and statistics tool handlers
 ├── tools_ai.go             # AI suggestions and chat
 ├── tools_bulk.go           # Bulk operation tool handlers
@@ -841,6 +864,8 @@ paperless-ngx-mcp/
 ├── go.mod / go.sum         # Dependencies
 ├── .github/workflows/
 │   ├── ci.yml              # CI: vet, staticcheck, test, coverage, build
+│   ├── image.yml           # Branch images: test, build and push to GHCR
+│   ├── claude.yml, claude-code-review.yml # Claude on issues and PRs
 │   └── release.yml         # Release: GoReleaser + MCPB bundles + Docker
 ├── .omp/
 │   ├── AGENTS.md           # Developer guide (omp agent context)
@@ -932,48 +957,114 @@ Mirrors tasks-mcp release:
 - Trigger: push semver tags (`v*`)
 - GoReleaser: cross-platform binaries (darwin/linux/windows x amd64/arm64)
 - MCPB bundles: platform-specific `.mcpb` ZIP archives uploaded to GitHub release
-- Docker: multi-arch images pushed to `ghcr.io/freeformz/paperless-ngx-mcp`
+- Docker: multi-arch images pushed to `ghcr.io/<owner>/<repository>`, here `ghcr.io/alexlenk/paperless-ngx-mcp`
 
 ### MCPB Manifest
 
+`manifest.json`, with `user_config` cut to its two required entries:
+
 ```json
 {
-    "manifest_version": "0.3",
-    "name": "paperless-ngx-mcp",
-    "display_name": "Paperless-ngx MCP",
-    "version": "0.0.0",
-    "description": "MCP server for Paperless-ngx document management. Search, browse, and manage documents and metadata.",
-    "author": {
-        "name": "freeformz",
-        "url": "https://github.com/freeformz"
+  "manifest_version": "0.3",
+  "name": "paperless-ngx-mcp",
+  "display_name": "Paperless-ngx MCP",
+  "version": "0.0.0",
+  "description": "MCP server for Paperless-ngx document management. Search, browse, and manage documents and metadata.",
+  "author": {
+    "name": "alexlenk",
+    "url": "https://github.com/alexlenk"
+  },
+  "user_config": {
+    "paperless_url": {
+      "type": "string",
+      "title": "Paperless-ngx URL",
+      "description": "Base URL of your Paperless-ngx instance (e.g. http://localhost:8000)",
+      "default": "http://localhost:8000",
+      "required": true
     },
-    "server": {
-        "type": "binary",
-        "entry_point": "server/paperless-ngx-mcp",
-        "mcp_config": {
-            "command": "${__dirname}/server/paperless-ngx-mcp",
-            "args": ["mcp"],
-            "env": {
-                "PAPERLESS_URL": "",
-                "PAPERLESS_TOKEN": ""
-            }
-        }
-    },
-    "tools": [
-        {"name": "document_list", "description": "Search and list documents"},
-        {"name": "document_get", "description": "Get document details"},
-        {"name": "document_update", "description": "Update document metadata"},
-        {"name": "tag_list", "description": "List tags"},
-        {"name": "correspondent_list", "description": "List correspondents"},
-        {"name": "document_type_list", "description": "List document types"}
-    ],
-    "compatibility": {
-        "platforms": ["darwin", "win32", "linux"]
+    "paperless_token": {
+      "type": "string",
+      "title": "Paperless-ngx API Token",
+      "description": "API authentication token. Generate one in Paperless-ngx under Settings > Administration > Auth Tokens.",
+      "required": true,
+      "sensitive": true
     }
+  },
+  "server": {
+    "type": "binary",
+    "entry_point": "server/paperless-ngx-mcp",
+    "mcp_config": {
+      "command": "${__dirname}/server/paperless-ngx-mcp",
+      "args": [
+        "mcp"
+      ],
+      "env": {
+        "PAPERLESS_URL": "${user_config.paperless_url}",
+        "PAPERLESS_TOKEN": "${user_config.paperless_token}",
+        "PAPERLESS_MCP_DOWNLOAD_DIR": "${user_config.download_dir}",
+        "PAPERLESS_MCP_POLICY_ENABLED": "${user_config.policy_enabled}",
+        "PAPERLESS_MCP_POLICY_FULL_TAGS": "${user_config.policy_full_tags}",
+        "PAPERLESS_MCP_POLICY_METADATA_TAGS": "${user_config.policy_metadata_tags}",
+        "PAPERLESS_MCP_POLICY_RESTRICTED_TAGS": "${user_config.policy_restricted_tags}",
+        "PAPERLESS_MCP_POLICY_PROTECTED_TAGS": "${user_config.policy_protected_tags}",
+        "PAPERLESS_MCP_POLICY_PROTECTED_CUSTOM_FIELDS": "${user_config.policy_protected_custom_fields}",
+        "PAPERLESS_MCP_AI_TIMEOUT": "${user_config.ai_timeout}"
+      },
+      "platform_overrides": {
+        "win32": {
+          "command": "${__dirname}/server/paperless-ngx-mcp.exe",
+          "args": [
+            "mcp"
+          ]
+        }
+      }
+    }
+  },
+  "tools": [
+    {
+      "name": "document_list",
+      "description": "Search and list documents"
+    },
+    {
+      "name": "document_get",
+      "description": "Get document details"
+    },
+    {
+      "name": "document_update",
+      "description": "Update document metadata"
+    },
+    {
+      "name": "document_download",
+      "description": "Download document files"
+    },
+    {
+      "name": "document_page_image",
+      "description": "Render a document page as a viewable image"
+    },
+    {
+      "name": "tag_list",
+      "description": "List tags"
+    },
+    {
+      "name": "correspondent_list",
+      "description": "List correspondents"
+    },
+    {
+      "name": "document_type_list",
+      "description": "List document types"
+    }
+  ],
+  "compatibility": {
+    "platforms": [
+      "darwin",
+      "win32",
+      "linux"
+    ]
+  }
 }
 ```
 
-The manifest's `user_config` (abridged above) holds the Paperless URL, the token (`"sensitive": true`), the download directory, and the policy filter settings: a `policy_enabled` boolean (default `false`) and five optional strings (default `""`) mapped to the `PAPERLESS_MCP_POLICY_*` variables.
+The other `user_config` entries are optional: the download directory, the policy filter settings (a `policy_enabled` boolean, default `false`, and five strings, default `""`) and `ai_timeout`. `mcp_config.env` maps each entry to its environment variable.
 
 ## Development Workflow
 
@@ -1003,9 +1094,7 @@ Test helpers should provide:
 
 These are explicitly out of scope for the current version but may be considered later:
 
-- **Document download/preview/thumbnail tools** — Binary file retrieval (`document_download`, `document_preview`, `document_thumbnail`, `document_bulk_download`). Requires design work on how binary content is handled in an MCP context where the agent cannot directly render files. Document list/get tools already return API URL paths for these resources.
 - **Claude Code hooks** — Session start/stop hooks for surfacing document state
 - **CLI subcommands** — Human-facing commands for listing documents, tags, etc.
 - **Batch tool calls** — Combine multiple list operations into a single tool for efficiency
-- **Document content extraction** — Return document text content for agent analysis
 - **Webhook integration** — React to Paperless-ngx events in real-time

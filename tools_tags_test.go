@@ -71,6 +71,26 @@ func TestTagCreate(t *testing.T) {
 	}
 }
 
+func TestTagCreateNoOwner(t *testing.T) {
+	for _, tc := range []struct {
+		arg       any
+		wantOwner bool // an owner key (null) is sent
+	}{{nil, false}, {false, false}, {true, true}, {"true", true}} {
+		var got captured
+		rh := newRouteHandler(t)
+		rh.Handle("POST", "/api/tags/", captureHandler(t, &got, 201, map[string]any{"id": 3}))
+		args := map[string]any{"name": "Batch", "matching_algorithm": "none"}
+		if tc.arg != nil {
+			args["no_owner"] = tc.arg
+		}
+		assertNotError(t, callTool(t, handleTagCreate(testClientAndServer(t, rh)), args))
+		owner, sent := got.body["owner"]
+		if sent != tc.wantOwner || owner != nil || got.body["matching_algorithm"] != float64(0) {
+			t.Errorf("no_owner %v: body = %v, want owner null sent: %v", tc.arg, got.body, tc.wantOwner)
+		}
+	}
+}
+
 func TestTagCreateRequiresName(t *testing.T) {
 	client := NewClient("http://unused", "unused")
 	result := callTool(t, handleTagCreate(client), map[string]any{})

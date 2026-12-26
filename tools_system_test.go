@@ -487,8 +487,9 @@ func TestLogGetRejectsInvalidId(t *testing.T) {
 
 func TestLogGetRejectsDotDot(t *testing.T) {
 	client := NewClient("http://unused", "unused")
-	result := callTool(t, handleLogGet(client), map[string]any{"id": ".."})
-	assertIsError(t, result)
+	for _, id := range []string{".", ".."} {
+		assertIsError(t, callTool(t, handleLogGet(client), map[string]any{"id": id}))
+	}
 }
 
 func TestRemoteVersion(t *testing.T) {

@@ -414,11 +414,21 @@ func TestConfigurePolicyLookupFailures(t *testing.T) {
 	}))
 	t.Cleanup(unauthorized.Close)
 	_, err := configurePolicy(context.Background(), getenvFrom(testPolicyEnv()), unauthorized.URL, "test-token", http.DefaultTransport, &bytes.Buffer{})
-	if err == nil || !strings.Contains(err.Error(), "Paperless answered with status 401") {
-		t.Fatalf("error = %v, want status 401", err)
+	if err == nil || !strings.Contains(err.Error(), "Paperless answered with status 401 (check PAPERLESS_TOKEN)") {
+		t.Fatalf("error = %v, want status 401 with a hint", err)
 	}
 	if strings.Contains(err.Error(), "secret-body-text") || strings.Contains(err.Error(), "test-token") {
 		t.Errorf("error leaks a response body or the token: %s", err)
+	}
+
+	// Paperless refuses the host name (Django's ALLOWED_HOSTS).
+	badHost := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "<h1>Bad Request (400)</h1>", http.StatusBadRequest)
+	}))
+	t.Cleanup(badHost.Close)
+	_, err = configurePolicy(context.Background(), getenvFrom(testPolicyEnv()), badHost.URL, "test-token", http.DefaultTransport, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "status 400 (") || !strings.Contains(err.Error(), "PAPERLESS_ALLOWED_HOSTS") || strings.Contains(err.Error(), "<h1>") {
+		t.Fatalf("error = %v, want status 400 with a hint and without the body", err)
 	}
 
 	// Paperless is unreachable.

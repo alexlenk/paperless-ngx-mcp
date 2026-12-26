@@ -485,7 +485,7 @@ func (r *policyResolver) resolveOnce(ctx context.Context, kind, name string) (id
 	}
 	if resp.StatusCode != http.StatusOK {
 		retry := resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusGatewayTimeout
-		return 0, retry, fmt.Errorf("policy: resolve %s %q: Paperless answered with status %d", kind, name, resp.StatusCode)
+		return 0, retry, fmt.Errorf("policy: resolve %s %q: Paperless answered with status %d%s", kind, name, resp.StatusCode, lookupStatusHint(resp.StatusCode))
 	}
 
 	var page struct {
@@ -511,6 +511,23 @@ func (r *policyResolver) resolveOnce(ctx context.Context, kind, name string) (id
 	default:
 		return 0, false, fmt.Errorf("policy: %s name %q is ambiguous: it matches %d objects (IDs %s)", kind, name, len(ids), joinInts(ids))
 	}
+}
+
+// lookupStatusHint names the usual cause of a refused startup lookup. The
+// response body stays out of the error: it isn't needed to find the cause and
+// could hold anything.
+func lookupStatusHint(status int) string {
+	switch status {
+	case http.StatusBadRequest:
+		return " (often the host in PAPERLESS_URL is missing from Paperless's PAPERLESS_ALLOWED_HOSTS; the Paperless log names it)"
+	case http.StatusUnauthorized:
+		return " (check PAPERLESS_TOKEN)"
+	case http.StatusForbidden:
+		return " (the API user needs view permission on tags and custom fields)"
+	case http.StatusNotAcceptable:
+		return " (Paperless-ngx 3.5.0 or newer is required)"
+	}
+	return ""
 }
 
 // redactURLError strips the URL from a *url.Error so a lookup failure does
