@@ -30,6 +30,9 @@ type Client struct {
 	longHTTPClient *http.Client
 	aiTimeout      time.Duration
 	cache          *Cache
+	// noAutoMatching makes the create tools leave automatic matching off by
+	// default: the policy filter refuses it.
+	noAutoMatching bool
 }
 
 // defaultAITimeout bounds an AI request when PAPERLESS_MCP_AI_TIMEOUT is unset:
@@ -62,6 +65,12 @@ func WithTransport(rt http.RoundTripper) ClientOption {
 		c.httpClient.Transport = rt
 		c.longHTTPClient.Transport = rt
 	}
+}
+
+// WithoutAutoMatching makes "none" the default matching algorithm of new tags,
+// correspondents, document types and storage paths.
+func WithoutAutoMatching() ClientOption {
+	return func(c *Client) { c.noAutoMatching = true }
 }
 
 // NewClient creates a new Paperless-ngx API client with in-memory caching.

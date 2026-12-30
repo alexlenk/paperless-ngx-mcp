@@ -33,7 +33,7 @@ func registerDocumentTypeTools(srv *server.MCPServer, client *Client) {
 		mcp.NewTool("document_type_create",
 			mcp.WithDescription("Create a new document type."),
 			mcp.WithString("name", mcp.Description("Document type name"), mcp.Required()),
-			withMatchingAlgorithm(", default auto"),
+			withMatchingAlgorithm(client.matchingDefaultDesc()),
 			mcp.WithString("match", mcp.Description("Match pattern")),
 			mcp.WithBoolean("is_insensitive", mcp.Description("Case-insensitive matching")),
 		),
@@ -84,7 +84,7 @@ func handleDocumentTypeCreate(client *Client) server.ToolHandlerFunc {
 			return errRes, nil
 		}
 
-		body := map[string]any{"name": name, "matching_algorithm": matchAuto}
+		body := map[string]any{"name": name, "matching_algorithm": client.defaultMatching()}
 		args := request.GetArguments()
 
 		if v := request.GetString("match", ""); v != "" {

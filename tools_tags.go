@@ -35,11 +35,11 @@ func registerTagTools(srv *server.MCPServer, client *Client) {
 
 	srv.AddTool(
 		mcp.NewTool("tag_create",
-			mcp.WithDescription("Create a new tag. For a one-off or working tag pass matching_algorithm: none: with the default, auto, paperless-ngx learns from the tagged documents and may later add the tag to new ones by itself. The new tag belongs to the API user, and other users who aren't admins can't see it unless you pass no_owner: true."),
+			mcp.WithDescription("Create a new tag. "+client.tagMatchingHint()+" The new tag belongs to the API user, and other users who aren't admins can't see it unless you pass no_owner: true."),
 			mcp.WithString("name", mcp.Description("Tag name"), mcp.Required()),
 			mcp.WithString("color", mcp.Description("Hex color (e.g., #a6cee3)")),
 			mcp.WithBoolean("is_inbox_tag", mcp.Description("Whether this is an inbox tag")),
-			withMatchingAlgorithm(", default auto"),
+			withMatchingAlgorithm(client.matchingDefaultDesc()),
 			mcp.WithString("match", mcp.Description("Match pattern")),
 			mcp.WithBoolean("is_insensitive", mcp.Description("Case-insensitive matching")),
 			withNumber("parent", mcp.Description("Parent tag ID for hierarchy. A document given a tag also gets its ancestors.")),
@@ -98,7 +98,7 @@ func handleTagCreate(client *Client) server.ToolHandlerFunc {
 			return errRes, nil
 		}
 
-		body := map[string]any{"name": name, "matching_algorithm": matchAuto}
+		body := map[string]any{"name": name, "matching_algorithm": client.defaultMatching()}
 		args := request.GetArguments()
 
 		if v := request.GetString("color", ""); v != "" {

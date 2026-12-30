@@ -81,19 +81,17 @@ func (t *policyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return resp, err
 	}
 
-	out := req.Clone(req.Context())
-	excluded := false
 	if t.pol.restrictedView != nil && len(segs) > 0 {
 		if resp, err := t.checkRestricted(req, segs, body); err != nil || resp != nil {
 			return resp, err
 		}
-		if len(segs) == 1 && segs[0] == "documents" && !isWriteMethod(req.Method) {
-			query, ex, resp, err := t.restrictList(req)
-			if err != nil || resp != nil {
-				return resp, err
-			}
-			out.URL.RawQuery = query
-			excluded = ex
+	}
+	out := req.Clone(req.Context())
+	var left leftOut
+	if len(segs) > 0 && segs[0] == "documents" && req.URL.RawQuery != "" {
+		left, resp, err = t.rewriteQuery(req, segs, out.URL)
+		if err != nil || resp != nil {
+			return resp, err
 		}
 	}
 	if body != nil {
@@ -105,7 +103,39 @@ func (t *policyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	return t.filterResponse(req, segs, resp, excluded)
+	return t.filterResponse(req, segs, resp, left)
+}
+
+// leftOut says which documents a changed list request leaves out.
+type leftOut struct {
+	restricted bool // restricted documents
+	metadata   bool // everything outside the full tier
+}
+
+// rewriteQuery changes the query of a document request where the filter needs
+// it: a list request leaves out the documents it may not tell about, and a
+// response always names the ID and tags of its documents.
+func (t *policyTransport) rewriteQuery(req *http.Request, segs []string, out *url.URL) (left leftOut, blocked *http.Response, err error) {
+	params, parseErr := url.ParseQuery(req.URL.RawQuery)
+	if parseErr != nil {
+		return left, t.block(req, "the query string is malformed"), nil
+	}
+	if len(segs) == 1 {
+		if t.pol.restrictedView != nil {
+			left.restricted, blocked, err = t.restrictList(req, params)
+			if err != nil || blocked != nil {
+				return left, blocked, err
+			}
+		}
+		left.metadata, blocked, err = t.limitTextSearch(req, params)
+		if err != nil || blocked != nil {
+			return left, blocked, err
+		}
+	}
+	completeFields(params)
+	// Always sent as read here, so paperless-ngx can't read it differently.
+	out.RawQuery = params.Encode()
+	return left, nil, nil
 }
 
 // route checks that req goes to the configured Paperless API and returns its
@@ -132,19 +162,29 @@ func (t *policyTransport) route(req *http.Request) ([]string, string) {
 	segs := strings.Split(rest, "/")
 	for _, s := range segs {
 		// A dot can also start a DRF format suffix ("616.json"), which would
-		// slip past the endpoint and ID matches below. Only log names may
-		// contain one.
-		if s == "" || s == "." || s == ".." || (strings.Contains(s, ".") && segs[0] != "logs") {
+		// slip past the endpoint and ID matches below.
+		if s == "" || strings.Contains(s, ".") {
 			return nil, "the request path is malformed"
 		}
 	}
 	return segs, ""
 }
 
-// checkRequest applies the request rules. It returns a response when the
-// request must not be forwarded (blocked, or a 404 from a tier lookup), or
-// nil to forward it.
+// checkRequest applies the request rules, then refuses every endpoint that
+// isn't known. It returns a response when the request must not be forwarded
+// (blocked, or a 404 from a tier lookup), or nil to forward it.
 func (t *policyTransport) checkRequest(req *http.Request, segs []string, body []byte) (*http.Response, error) {
+	if resp, err := t.checkRules(req, segs, body); err != nil || resp != nil {
+		return resp, err
+	}
+	if !knownEndpoint(req.Method, segs) {
+		return t.block(req, "%s /api/%s is not allowed by the policy filter", req.Method, strings.Join(segs, "/")), nil
+	}
+	return nil, nil
+}
+
+// checkRules applies the rules for the endpoints that have some.
+func (t *policyTransport) checkRules(req *http.Request, segs []string, body []byte) (*http.Response, error) {
 	if len(segs) == 0 {
 		return nil, nil
 	}
@@ -163,6 +203,14 @@ func (t *policyTransport) checkRequest(req *http.Request, segs []string, body []
 			}
 			return t.checkTagWrite(req, id, body)
 		}
+	case "correspondents", "document_types":
+		if write {
+			return t.checkMatchingWrite(req, segs[0], body), nil
+		}
+	case "search":
+		if len(segs) > 1 {
+			return t.block(req, "autocomplete is not allowed: it suggests words from the text of all documents"), nil
+		}
 	case "custom_fields":
 		if write {
 			return t.checkCustomFieldWrite(req, segs[1:], body), nil
@@ -174,6 +222,9 @@ func (t *policyTransport) checkRequest(req *http.Request, segs []string, body []
 	case "storage_paths":
 		if len(segs) >= 2 && segs[1] == "test" {
 			return t.block(req, "testing storage paths is not allowed: the template can read document content"), nil
+		}
+		if write {
+			return t.checkMatchingWrite(req, segs[0], body), nil
 		}
 	case "share_link_bundles":
 		if write {
@@ -195,6 +246,9 @@ func (t *policyTransport) checkRequest(req *http.Request, segs []string, body []
 // checkDocuments applies the rules for /api/documents/….
 func (t *policyTransport) checkDocuments(req *http.Request, rest []string, body []byte) (*http.Response, error) {
 	if len(rest) == 0 {
+		if req.Method != http.MethodGet {
+			return t.block(req, "%s on the document list is not allowed", req.Method), nil
+		}
 		return nil, nil
 	}
 	id, isDoc := parseID(rest[0])
@@ -215,22 +269,23 @@ func (t *policyTransport) checkDocuments(req *http.Request, rest []string, body 
 			return t.checkBulkEdit(req, body)
 		case "post_document":
 			return t.checkUpload(req, body)
-		case "rotate", "reprocess", "delete", "selection_data":
+		case "rotate", "reprocess", "delete":
 			return nil, nil
+		case "selection_data":
+			return t.checkSelectionData(req, body), nil
+		case "next_asn":
+			if req.Method == http.MethodGet && len(rest) == 1 {
+				return nil, nil
+			}
 		}
 		// Anything else, such as run_zone_ocr of Paperless 3.6+ (it writes
-		// document text into custom fields, protected ones included), may
-		// only be read, and only if it can't be a document in a spelling
-		// parseID doesn't know.
-		if isWriteMethod(req.Method) || len(rest) > 1 || strings.ContainsAny(rest[0], "0123456789") {
-			return t.block(req, "this document action is not allowed by the policy filter"), nil
-		}
-		return nil, nil
+		// document text into custom fields, protected ones included).
+		return t.block(req, "this document action is not allowed by the policy filter"), nil
 	}
 
 	if len(rest) == 1 {
 		switch req.Method {
-		case http.MethodGet, http.MethodHead, http.MethodDelete:
+		case http.MethodGet, http.MethodDelete:
 			// GET responses are filtered by their own tags; deleting moves the
 			// document to the trash and returns no text.
 			return nil, nil
@@ -267,8 +322,8 @@ func (t *policyTransport) checkDocuments(req *http.Request, rest []string, body 
 // "excluded_documents"; the filter checks the IDs a request names, so such a
 // selection is refused outright. The body must be a JSON object: Paperless
 // also parses form data, which could carry "all" unseen. selection_data only
-// returns counts of metadata and post_document is a multipart upload, so both
-// are left to their own rules.
+// returns counts and post_document is a multipart upload, so both are left to
+// their own rules.
 func (t *policyTransport) checkSelection(req *http.Request, action string, body []byte) *http.Response {
 	if req.Method != http.MethodPost || action == "selection_data" || action == "post_document" {
 		return nil
@@ -288,7 +343,8 @@ func (t *policyTransport) checkSelection(req *http.Request, action string, body 
 	return nil
 }
 
-// checkDocumentWrite applies rule 2 to PATCH and PUT on a document.
+// checkDocumentWrite applies rule 2 to PATCH and PUT on a document. The text
+// may only be replaced where it may also be read.
 func (t *policyTransport) checkDocumentWrite(req *http.Request, id int, body []byte) (*http.Response, error) {
 	obj, ok := t.jsonObject(req, body)
 	if !ok {
@@ -305,13 +361,17 @@ func (t *policyTransport) checkDocumentWrite(req *http.Request, id int, body []b
 	}
 	newTags, hasTags := obj["tags"]
 	newFields, hasFields := obj["custom_fields"]
-	if !hasTags && !hasFields {
+	_, hasContent := obj["content"]
+	if !hasTags && !hasFields && !hasContent {
 		return nil, nil
 	}
 
 	state, resp, err := t.lookupDocument(req, id, hasFields)
 	if err != nil || resp != nil {
 		return resp, err
+	}
+	if tr := t.pol.tierOf(state.tags); hasContent && tr != tierFull {
+		return t.block(req, "the text (content) of document %d may not be changed (tier: %s)", id, tr), nil
 	}
 
 	if hasTags {
@@ -547,6 +607,9 @@ func (t *policyTransport) checkTagWrite(req *http.Request, id int, body []byte) 
 	if id != 0 && t.pol.protectedTags[id] {
 		return t.block(req, "tag %s is protected and may not be changed or deleted", t.pol.tagLabel(id)), nil
 	}
+	if resp := t.checkMatchingWrite(req, "tags", body); resp != nil {
+		return resp, nil
+	}
 
 	parent, hasParent := 0, false
 	if req.Method != http.MethodDelete {
@@ -702,9 +765,9 @@ func (t *policyTransport) checkBulkEditObjects(req *http.Request, body []byte) (
 // filterResponse removes document text from 2xx JSON responses: for every
 // document outside the full tier, the "content" key and the search
 // highlights built from content, and the slugs of share links. With restricted
-// documents visible it also reduces those (excluded: the request was changed to
-// leave them out). Other responses pass unchanged.
-func (t *policyTransport) filterResponse(req *http.Request, segs []string, resp *http.Response, excluded bool) (*http.Response, error) {
+// documents visible it also reduces those. left tells what the changed request
+// left out, which the response then says. Other responses pass unchanged.
+func (t *policyTransport) filterResponse(req *http.Request, segs []string, resp *http.Response, left leftOut) (*http.Response, error) {
 	if resp.StatusCode < 200 || resp.StatusCode > 299 || !isJSONContentType(resp.Header.Get("Content-Type")) {
 		return resp, nil
 	}
@@ -726,12 +789,27 @@ func (t *policyTransport) filterResponse(req *http.Request, segs []string, resp 
 	if err != nil || blocked != nil {
 		return blocked, err
 	}
+	root, _ := v.(map[string]any)
+	if len(segs) == 1 && segs[0] == "search" && root != nil {
+		// Before anything else: these are replaced, not filtered.
+		if blocked, err := t.replaceSearchDocuments(req, root); err != nil || blocked != nil {
+			return blocked, err
+		}
+		changed = true
+	}
+	if left.metadata && root != nil {
+		root["metadata_tier_excluded"] = true
+		changed = true
+	}
 	if t.pol.restrictedView != nil {
-		hidden, blocked, err := t.hideRestricted(req, segs, v, excluded)
+		hidden, blocked, err := t.hideRestricted(req, segs, v, left.restricted)
 		if err != nil || blocked != nil {
 			return blocked, err
 		}
 		changed = changed || hidden
+	}
+	if holdsDocuments(segs) {
+		changed = removeUnidentifiedText(v) || changed
 	}
 
 	docs := collectDocuments(v, nil)
@@ -760,6 +838,14 @@ func (t *policyTransport) filterResponse(req *http.Request, segs []string, resp 
 	}
 
 	for i, doc := range docs {
+		// paperless-ngx computes the score from how many documents contain a
+		// word, hidden ones included.
+		if hit, ok := doc["__search_hit__"].(map[string]any); ok {
+			if _, has := hit["score"]; has {
+				delete(hit, "score")
+				changed = true
+			}
+		}
 		if tiers[i] == tierFull {
 			continue
 		}
@@ -795,13 +881,11 @@ func (t *policyTransport) filterResponse(req *http.Request, segs []string, resp 
 func collectDocuments(v any, docs []map[string]any) []map[string]any {
 	switch x := v.(type) {
 	case map[string]any:
-		if n, ok := x["id"].(json.Number); ok {
-			if _, err := strconv.Atoi(n.String()); err == nil {
-				_, hasContent := x["content"]
-				_, hasHit := x["__search_hit__"]
-				if hasContent || hasHit {
-					docs = append(docs, x)
-				}
+		if hasIntegerID(x) {
+			_, hasContent := x["content"]
+			_, hasHit := x["__search_hit__"]
+			if hasContent || hasHit {
+				docs = append(docs, x)
 			}
 		}
 		for _, child := range x {
@@ -813,6 +897,31 @@ func collectDocuments(v any, docs []map[string]any) []map[string]any {
 		}
 	}
 	return docs
+}
+
+func hasIntegerID(obj map[string]any) bool {
+	n, ok := obj["id"].(json.Number)
+	if !ok {
+		return false
+	}
+	_, err := strconv.Atoi(n.String())
+	return err == nil
+}
+
+// holdsDocuments reports whether a response of an endpoint is a document or a
+// list of them. The actions of a single document are not: those that return
+// text pass for the full tier only.
+func holdsDocuments(segs []string) bool {
+	if len(segs) == 0 {
+		return false
+	}
+	switch segs[0] {
+	case "documents":
+		return len(segs) <= 2
+	case "trash", "search":
+		return true
+	}
+	return false
 }
 
 // --- Lookups through the base transport ---

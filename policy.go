@@ -486,7 +486,7 @@ func configurePolicyRetry(ctx context.Context, getenv func(string) string, baseU
 	if err != nil {
 		return nil, err
 	}
-	return []ClientOption{WithTransport(rt)}, nil
+	return []ClientOption{WithTransport(rt), WithoutAutoMatching()}, nil
 }
 
 func formatNamedIDs(ids []namedID) string {

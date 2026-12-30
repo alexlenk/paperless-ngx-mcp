@@ -127,11 +127,11 @@ SIGKILL can't be caught. A server killed that way (`kill -9`, the OOM killer, or
 
 ### Policy Filter
 
-An opt-in filter (`policy.go`, `policy_transport.go`, `policy_restricted.go`) for agents that should work with the metadata of every document their Paperless user can see, but read the text and files only of some. Paperless can't express this itself: its permissions are per document and per object type, not per field. The filter is off unless `PAPERLESS_MCP_POLICY_ENABLED=true`; off, `NewClient` builds the client exactly as without it. User-facing documentation, including the Paperless permissions it relies on and what it does not stop, is in the README's "Policy filter" section.
+An opt-in filter (`policy.go`, `policy_transport.go`, `policy_endpoints.go`, `policy_search.go`, `policy_restricted.go`) for agents that should work with the metadata of every document their Paperless user can see, but read the text and files only of some. Paperless can't express this itself: its permissions are per document and per object type, not per field. The filter is off unless `PAPERLESS_MCP_POLICY_ENABLED=true`; off, `NewClient` builds the client exactly as without it. User-facing documentation, including the Paperless permissions it relies on and what it does not stop, is in the README's "Policy filter" section.
 
 **Startup.** With the filter on, the full and metadata tag lists must be non-empty. Every configured name is resolved with `GET /api/tags/?name__iexact=…` or `GET /api/custom_fields/?name__iexact=…` and must match exactly one object with the exact, case-sensitive name; otherwise the server exits with an error. An error status from Paperless is reported with its usual cause (400: `PAPERLESS_ALLOWED_HOSTS`, 401: the token, 403: permissions, 406: the version), never with the response body. The resolved names and IDs are logged to stderr. Off, the server logs `policy filter: disabled`.
 
-**Enforcement.** The filter is installed as `http.Client.Transport`, so every request from every tool passes through it; tool handlers are unchanged. A blocked request is never sent; the transport answers 403 with `{"detail": "policy: <reason>"}`. Lookups (a document's tags, the tag hierarchy) go through the base transport with the request's credentials and are never cached. Requests to another origin than `PAPERLESS_URL` (for example after a redirect), outside `/api/`, or with encoded characters, dot segments or format suffixes in the path are refused.
+**Enforcement.** The filter is installed as `http.Client.Transport`, so every request from every tool passes through it; tool handlers are unchanged. A blocked request is never sent; the transport answers 403 with `{"detail": "policy: <reason>"}`. Lookups (a document's tags, the tag hierarchy) go through the base transport with the request's credentials and are never cached. Requests to another origin than `PAPERLESS_URL` (for example after a redirect), outside `/api/`, or with encoded characters, dot segments or format suffixes in the path are refused. So is every method and path that `policy_endpoints.go` doesn't list, so an endpoint added by a later Paperless version fails closed.
 
 **Tiers.** From the document's tag IDs, deny wins: any restricted tag → restricted; any metadata tag → metadata; a full tag and neither of those → full; no tier tag → metadata. Restricted is treated like metadata unless rule 3 is switched on.
 
@@ -140,7 +140,12 @@ An opt-in filter (`policy.go`, `policy_transport.go`, `policy_restricted.go`) fo
 | Request | Rule |
 |---|---|
 | `GET`, `DELETE` `/api/documents/{id}/`; `…/metadata/`, `…/notes/`, `…/share_links/` | pass (responses filtered) |
-| `PATCH`/`PUT` `/api/documents/{id}/` | rule 2, then pass (response filtered) |
+| `PATCH`/`PUT` `/api/documents/{id}/` | `content` only in the full tier; rule 2, then pass (response filtered) |
+| any `/api/documents/…` request with `fields` | `id` and `tags` are added to it, so that the response can be filtered |
+| `GET /api/documents/` with a parameter not known to depend on metadata only (`text`, `query`, `content__*`, `title_content`, `search`, `more_like_id`, unknown ones) | limited to the full tier: `tags__id__in` = full tags, `tags__id__none` += metadata and restricted tags. The caller's tag filters are kept, or the request is blocked where they can't be combined. The response gets `metadata_tier_excluded: true`. `more_like_id` needs a full-tier document |
+| `GET /api/search/` | `documents` is replaced by the results of list requests: by text in the full tier, then by title in every tier; `total` is corrected |
+| `/api/search/autocomplete/`; `selection_data` with a text filter | always blocked |
+| writes to tags, correspondents, document types, storage paths | blocked with a non-empty `match`, a `matching_algorithm` other than 0, or a storage path `path`: Paperless applies them to the text of new documents. The create tools default to 0 while the filter is on |
 | `…/download/`, `…/preview/`, `…/thumb/`, `…/history/`, `…/suggestions/`, `…/ai_suggestions/`, any other per-document action | full tier only; tier looked up uncached via `GET /api/documents/{id}/?fields=id,tags`; a 404 from the lookup (unknown, trashed or version IDs) is passed through |
 | `POST /api/documents/email/`, `POST /api/documents/{id}/email/`, `/api/documents/chat/` | always blocked |
 | `/api/documents/merge/`, `/edit_pdf/`, `/remove_password/`, `/merge_as_versions/`; `bulk_edit` `merge`, `split`, `delete_pages`, `edit_pdf`, `remove_password` | always blocked |
@@ -153,7 +158,7 @@ An opt-in filter (`policy.go`, `policy_transport.go`, `policy_restricted.go`) fo
 | `/api/ocr_templates/` (any method), `POST /api/documents/run_zone_ocr/`, `/api/documents/{id}/run-zone-ocr/` (paperless-ngx 3.6) | always blocked: they return document text or write it into custom fields |
 | any other write to `/api/documents/<action>/`, and any path there that could be a document ID in another spelling | always blocked |
 
-Responses: in every 2xx JSON response, each object with an integer `id` and a `content` or `__search_hit__` key is a document. Its tier comes from its `tags`, or from a batch lookup (`GET /api/documents/?id__in=…&fields=id,tags`) when the response has no tags; documents the lookup doesn't return are metadata. Outside the full tier, `content` and `__search_hit__.highlights` are removed (`score`, `rank` and `note_highlights` stay), and `Content-Length` is updated. In responses of `/api/share_links/`, `/api/share_link_bundles/` and `/api/documents/{id}/share_links/`, `slug` is removed (and `slug_hidden` set) unless every document the link serves is in the full tier. A 2xx JSON body that doesn't parse is blocked. Search, `more_like_id` and the `content` filter are not restricted: they may match metadata-tier documents, and `search_autocomplete` suggests words from their text; both are accepted and documented.
+Responses: in every 2xx JSON response, each object with an integer `id` and a `content` or `__search_hit__` key is a document. Its tier comes from its `tags`, or from a batch lookup (`GET /api/documents/?id__in=…&fields=id,tags`) when the response has no tags; documents the lookup doesn't return are metadata. Outside the full tier, `content` and `__search_hit__.highlights` are removed (`rank` and `note_highlights` stay), and `Content-Length` is updated. `__search_hit__.score` is removed in every tier, since it depends on how many documents contain a word. In a document, list, trash or search response, an object with one of these keys but no integer `id` loses both. In responses of `/api/share_links/`, `/api/share_link_bundles/` and `/api/documents/{id}/share_links/`, `slug` is removed (and `slug_hidden` set) unless every document the link serves is in the full tier. A 2xx JSON body that doesn't parse is blocked.
 
 **Rule 2: the classification is read-only.** Protected tags are the full, metadata and restricted tags plus `PAPERLESS_MCP_POLICY_PROTECTED_TAGS`; protected fields are `PAPERLESS_MCP_POLICY_PROTECTED_CUSTOM_FIELDS`.
 
@@ -170,7 +175,7 @@ Responses: in every 2xx JSON response, each object with an integer `id` and a `c
 | `POST /api/custom_fields/`, `PATCH`/`PUT`/`DELETE` `/api/custom_fields/{id}/` | the field is protected, or `name` is one of the configured field names (whitespace and case aside) |
 | `POST /api/bulk_edit_objects/` | `operation` is `set_permissions`, or `object_type` is `tags` and `objects` contains a protected tag or a parent of one, or selects `all` |
 
-Request bodies that should be JSON (or multipart for uploads) but don't parse are blocked. Everything else passes; Paperless's permissions decide.
+Request bodies that should be JSON (or multipart for uploads) but don't parse are blocked. Every other request to a listed endpoint passes; Paperless's permissions decide.
 
 **Rule 3 (optional): restricted documents in reduced form.** On with `PAPERLESS_MCP_POLICY_RESTRICTED_VISIBLE=true`, for a user that may view restricted documents. "Shown fields" are `…_RESTRICTED_CUSTOM_FIELDS` plus `…_RESTRICTED_WRITABLE_CUSTOM_FIELDS`. A document whose tier can't be read counts as restricted.
 
@@ -178,8 +183,8 @@ Request bodies that should be JSON (or multipart for uploads) but don't parse ar
 |---|---|
 | Responses | documents are found by place (`/api/documents/` and `/api/trash/` results, `/api/documents/{id}/`) as well as by key. A restricted one keeps only `id`, `created`, `added`, `deleted_at`, `correspondent`, `document_type`, `tags`, the shown `custom_fields` and, with `…_RESTRICTED_TITLES`, `title`; `restricted: true` is added. Restricted entries of `duplicate_documents` are dropped. |
 | `GET /api/documents/` | if any parameter isn't known to depend only on shown keys (`custom_field_query` is parsed), the restricted tag IDs are added to `tags__id__none` and the response gets `restricted_excluded: true`. Paperless intersects search results with these filters, so counts are covered. `has_duplicates`, and `more_like_id` of a restricted document, are blocked. |
-| `GET /api/search/` | `documents` is replaced by the result of a list request without restricted documents, and `total` corrected: the endpoint returns at most three, so dropping a restricted hit would show that it matched. |
-| `/api/search/autocomplete/`, `…/ai_suggestions/`, writes to `/api/trash/`, `selection_data` by filter | blocked |
+| `GET /api/search/` | the list requests of rule 1 also leave out restricted documents: the endpoint returns at most three, so dropping a restricted hit would show that it matched. |
+| `…/ai_suggestions/`, writes to `/api/trash/`, `selection_data` by filter | blocked |
 | `…/metadata/`, `…/notes/`, `…/share_links/` and writes on a restricted document (a version ID is mapped to its document); `bulk_edit`, `rotate`, `reprocess`, `delete`, `selection_data` naming one or an unknown ID | blocked, except `bulk_edit` `modify_custom_fields` that touches only writable fields |
 | custom field writes on any document, uploads included | blocked if they add or remove a document link to a restricted document in a field that isn't writable (Paperless writes the link into both documents) |
 | `PATCH`/`PUT`/`DELETE` `/api/custom_fields/{id}/` | shown fields are treated like protected ones |

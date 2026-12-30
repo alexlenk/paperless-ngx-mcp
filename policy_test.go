@@ -537,8 +537,8 @@ func TestConfigurePolicyRetryWaitsForPaperless(t *testing.T) {
 	if err != nil {
 		t.Fatalf("configurePolicyRetry: %s\n%s", err, log.String())
 	}
-	if len(opts) != 1 {
-		t.Fatalf("got %d client options, want the policy transport", len(opts))
+	if len(opts) != 2 {
+		t.Fatalf("got %d client options, want the policy transport and no automatic matching", len(opts))
 	}
 	if got := strings.Count(log.String(), "policy filter: Paperless not reachable yet"); got != 2 {
 		t.Errorf("logged %d retries, want 2:\n%s", got, log.String())

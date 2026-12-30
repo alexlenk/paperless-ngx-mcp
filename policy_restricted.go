@@ -139,13 +139,9 @@ func (v *restrictedView) harmlessFieldQuery(q any) bool {
 
 // restrictList checks a document list request. When it uses any parameter that
 // could reveal more about restricted documents than they show, such as a text
-// search, it returns a query that leaves them out; Paperless applies
+// search, it changes params so that they are left out; Paperless applies
 // tags__id__none to search results and counts too. excluded reports that.
-func (t *policyTransport) restrictList(req *http.Request) (query string, excluded bool, blocked *http.Response, err error) {
-	params, parseErr := url.ParseQuery(req.URL.RawQuery)
-	if parseErr != nil {
-		return "", false, t.block(req, "the query string is malformed"), nil
-	}
+func (t *policyTransport) restrictList(req *http.Request, params url.Values) (excluded bool, blocked *http.Response, err error) {
 	for _, key := range sortedParams(params) {
 		for _, value := range params[key] {
 			if !t.pol.restrictedView.harmless(key, value) {
@@ -155,41 +151,33 @@ func (t *policyTransport) restrictList(req *http.Request) (query string, exclude
 	}
 	if _, has := params["has_duplicates"]; has {
 		// It would match a document whose only duplicate is restricted.
-		return "", false, t.block(req, "has_duplicates is not available while restricted documents are visible"), nil
+		return false, t.block(req, "has_duplicates is not available while restricted documents are visible"), nil
 	}
 	for _, key := range []string{"more_like_id", "more_like"} {
 		for _, value := range params[key] {
 			// The results would show what the source document is about.
 			id, ok := parseID(value)
 			if !ok {
-				return "", false, t.block(req, "%s must be a document ID", key), nil
+				return false, t.block(req, "%s must be a document ID", key), nil
 			}
 			states, resp, err := t.lookupStates(req, []int{id}, false)
 			if err != nil || resp != nil {
-				return "", false, resp, err
+				return false, resp, err
 			}
 			if s, found := states[id]; !found || t.pol.tierOf(s.tags) == tierRestricted {
-				return "", false, t.block(req, "document %d is restricted or was not found, so similar documents can't be searched", id), nil
+				return false, t.block(req, "document %d is restricted or was not found, so similar documents can't be searched", id), nil
 			}
 		}
 	}
 	if !excluded {
-		return params.Encode(), false, nil, nil
+		return false, nil, nil
 	}
-	none := sortedKeys(t.pol.restricted)
-	if given := params["tags__id__none"]; len(given) > 0 && given[len(given)-1] != "" {
-		// Paperless reads the last value, and ignores the whole filter if any
-		// part of it isn't a number.
-		for part := range strings.SplitSeq(given[len(given)-1], ",") {
-			id, ok := parseID(strings.TrimSpace(part))
-			if !ok {
-				return "", false, t.block(req, "tags__id__none must be a list of tag IDs"), nil
-			}
-			none = append(none, id)
-		}
+	given, ok := lastIDList(params["tags__id__none"])
+	if !ok {
+		return false, t.block(req, "tags__id__none must be a list of tag IDs"), nil
 	}
-	params.Set("tags__id__none", joinIntsComma(none))
-	return params.Encode(), true, nil, nil
+	params.Set("tags__id__none", joinIntsComma(append(sortedKeys(t.pol.restricted), given...)))
+	return true, nil, nil
 }
 
 func sortedParams(params url.Values) []string {
@@ -208,10 +196,6 @@ func sortedParams(params url.Values) []string {
 // would reveal more than their visible keys are refused.
 func (t *policyTransport) checkRestricted(req *http.Request, segs []string, body []byte) (*http.Response, error) {
 	switch segs[0] {
-	case "search":
-		if len(segs) > 1 {
-			return t.block(req, "autocomplete is not available while restricted documents are visible: it suggests words from their text"), nil
-		}
 	case "trash":
 		if isWriteMethod(req.Method) {
 			return t.block(req, "restoring or emptying the trash is not allowed while restricted documents are visible"), nil
@@ -443,8 +427,7 @@ func (t *policyTransport) hideRestricted(req *http.Request, segs []string, v any
 	}
 	switch {
 	case len(segs) == 1 && segs[0] == "search":
-		// Before anything else: these are replaced, not filtered.
-		return true, nil, t.replaceSearchDocuments(req, root)
+		return false, nil, nil // see replaceSearchDocuments
 	case len(segs) == 1 && (segs[0] == "documents" || segs[0] == "trash"):
 		add(root["results"])
 		if excluded && root != nil {
@@ -517,49 +500,6 @@ func documentTags(doc map[string]any) ([]int, bool) {
 		return nil, false
 	}
 	return asIntList(raw)
-}
-
-// replaceSearchDocuments swaps the documents of a global search for those of a
-// list request that leaves restricted documents out. The endpoint returns at
-// most three documents, so merely dropping a restricted one would show that it
-// matched.
-func (t *policyTransport) replaceSearchDocuments(req *http.Request, root map[string]any) error {
-	if root == nil {
-		return nil
-	}
-	old, _ := root["documents"].([]any)
-	q := req.URL.Query()
-	key := "text"
-	if q.Get("db_only") != "" {
-		key = "title__icontains"
-	}
-	status, _, body, err := t.get(req, "/api/documents/", url.Values{
-		key: {q.Get("query")}, "tags__id__none": {joinIntsComma(sortedKeys(t.pol.restricted))},
-		"page_size": {"3"}, "fields": {"id,title,created"},
-	})
-	if err != nil {
-		return err
-	}
-	found := []any{}
-	if status == http.StatusOK {
-		v, err := decodeJSON(body)
-		if err != nil {
-			return fmt.Errorf("policy: search lookup: unexpected response format")
-		}
-		page, _ := v.(map[string]any)
-		results, _ := page["results"].([]any)
-		for _, r := range results {
-			if doc, ok := r.(map[string]any); ok {
-				found = append(found, map[string]any{"id": doc["id"], "title": doc["title"], "created": doc["created"]})
-			}
-		}
-	}
-	root["documents"] = found
-	if total, ok := asInt(root["total"]); ok {
-		root["total"] = total - len(old) + len(found)
-	}
-	root["restricted_excluded"] = true
-	return nil
 }
 
 // --- Lookups ---
