@@ -2,9 +2,10 @@ name: Branch image
 
 # Builds and pushes a container image for every push to a branch, for
 # testing a branch on a server before it is released. Images are tagged
-# with the branch name (slashes become dashes, e.g.
-# claude-sleepy-goodall-k8li2b) and sha-<short commit>. Release images
-# (version tags and latest) come only from the Release workflow.
+# branch-<name> (slashes become dashes, e.g.
+# branch-claude-sleepy-goodall-k8li2b) and sha-<short commit>. Release images
+# (version tags and latest) come only from the Release workflow; the prefix
+# keeps a branch named "latest" or like a version from replacing them.
 #
 # Dependabot's branches are built, which tests the Dockerfile, but not pushed:
 # nobody has looked at those updates yet.
@@ -54,7 +55,7 @@ jobs:
           flavor: |
             latest=false
           tags: |
-            type=ref,event=branch
+            type=ref,event=branch,prefix=branch-
             type=sha
 
       - name: Build and push

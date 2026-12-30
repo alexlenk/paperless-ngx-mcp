@@ -125,12 +125,12 @@ func TestRestrictedDocumentKeys(t *testing.T) {
 		}
 	}
 
-	// Without tags or content in the response, the tier is looked up.
+	// The filter asks for the ID and tags itself.
 	_, data = send(t, c, "GET", "/api/documents/5/?fields=title,versions,id", nil, "")
-	if got := decodeObject(t, data); len(got) != 2 || got["restricted"] != true {
-		t.Errorf("fields without tags: %v, want id and the marker only", got)
+	if got := decodeObject(t, data); len(got) != 3 || got["restricted"] != true || got["tags"] == nil {
+		t.Errorf("fields without tags: %v, want id, tags and the marker only", got)
 	}
-	// Even an answer without an ID is reduced.
+	// Also without an ID in the request.
 	_, data = send(t, c, "GET", "/api/documents/5/?fields=title", nil, "")
 	if bytes.Contains(data, []byte(restrictedMarker)) {
 		t.Errorf("fields=title leaks: %s", data)
@@ -162,12 +162,9 @@ func TestRestrictedOffIsUnchanged(t *testing.T) {
 	if doc["restricted"] != nil || doc["original_file_name"] == nil || doc["content"] != nil {
 		t.Errorf("document = %v, want ordinary metadata", doc)
 	}
-	_, data = send(t, c, "GET", "/api/documents/?text=diagnosis", nil, "")
+	_, data = send(t, c, "GET", "/api/documents/?title__icontains=title", nil, "")
 	if ids := resultIDs(t, data); !slices.Equal(ids, []int{docRestricted}) || decodeObject(t, data)["restricted_excluded"] != nil {
-		t.Errorf("ids = %v, want the search untouched", ids)
-	}
-	if status, _ := send(t, c, "GET", "/api/search/autocomplete/?term=x", nil, ""); status != http.StatusOK {
-		t.Errorf("autocomplete: %d, want 200", status)
+		t.Errorf("ids = %v, want the title filter untouched", ids)
 	}
 }
 
@@ -279,12 +276,17 @@ func TestRestrictedGlobalSearch(t *testing.T) {
 		if len(docs) != 1 || docs[0].(map[string]any)["id"] != float64(docFull) || got["total"] != float64(2) || got["restricted_excluded"] != true {
 			t.Errorf("%s: %s, want only document 1 and total 2", query, data)
 		}
-		if len(fp.log) != 2 || !strings.Contains(fp.log[1], want) || !strings.Contains(fp.log[1], "tags__id__none=105") {
-			t.Errorf("%s: requests %v, want a list without restricted documents", query, fp.log)
+		if len(fp.log) < 2 || !strings.Contains(fp.log[1], want) {
+			t.Errorf("%s: requests %v, want a list with %s", query, fp.log, want)
+		}
+		for _, sent := range fp.log[1:] {
+			if !strings.Contains(sent, "tags__id__none=105") {
+				t.Errorf("%s: request %s, want it without restricted documents", query, sent)
+			}
 		}
 	}
 	status, data := send(t, c, "GET", "/api/search/autocomplete/?term=dia", nil, "")
-	assertBlocked(t, fp, status, data, "GET", "/api/search/autocomplete/", "autocomplete is not available")
+	assertBlocked(t, fp, status, data, "GET", "/api/search/autocomplete/", "autocomplete is not allowed")
 }
 
 func TestRestrictedDuplicatesAreHidden(t *testing.T) {
@@ -348,7 +350,7 @@ func TestRestrictedRequests(t *testing.T) {
 
 		{"selection data", "POST", "/api/documents/selection_data/", map[string]any{"documents": []int{5}}, readOnly},
 		{"selection data of another", "POST", "/api/documents/selection_data/", map[string]any{"documents": []int{2}}, ""},
-		{"selection data by filter", "POST", "/api/documents/selection_data/", map[string]any{"all": true, "filters": map[string]any{"content__icontains": "x"}}, "selecting documents by filter (all)"},
+		{"selection data by filter", "POST", "/api/documents/selection_data/", map[string]any{"all": true, "filters": map[string]any{"title__icontains": "x"}}, "selecting documents by filter (all)"},
 
 		// Links write to the linked document too.
 		{"patch adds link", "PATCH", "/api/documents/1/", patchLinks(5), link},

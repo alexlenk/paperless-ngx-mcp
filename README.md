@@ -57,7 +57,7 @@ docker run --rm -i \
 
 To run the server over HTTP instead, see [HTTP mode](#http-mode-serve).
 
-Besides release images, every push to a branch builds `ghcr.io/alexlenk/paperless-ngx-mcp:<branch>` (slashes become dashes) and `:sha-<short commit>` for amd64 and arm64, for testing a branch before it is released. These never move `latest`.
+Besides release images, every push to a branch builds `ghcr.io/alexlenk/paperless-ngx-mcp:branch-<branch>` (slashes become dashes) and `:sha-<short commit>` for amd64 and arm64, for testing a branch before it is released. These never move `latest`.
 
 ### From source
 
@@ -127,12 +127,37 @@ A metadata tag wins over a full tag: a document tagged both `dp:internal` and `d
 
 Metadata is everything except the text: title, correspondent, document type, tags, dates, ASN, custom fields, notes, file metadata (`document_metadata`) and share links. For documents outside the full tier, the filter:
 
-- removes `content` and the search highlights built from it from every JSON response (`document_list`, `document_get`, `document_update`, full-text search, `more_like_id`, `search_global`, `trash_list`, and any other response that carries documents);
+- removes `content` and the search highlights built from it from every JSON response (`document_list`, `document_get`, `document_update`, `search_global`, `trash_list`, and any other response that carries documents);
+- leaves them out of every search in document text (see [below](#text-searches-cover-the-full-tier-only));
+- refuses to change their text (`content` in `document_update`);
 - blocks `document_download` (all variants, including thumbnails), `document_page_image`, `document_history` (the audit log holds old and new text) and `document_suggestions`, and any other per-document endpoint not known to be metadata only.
 
 Files of trashed documents, and files requested by the ID of an older document version, are blocked in every tier: the tier lookup can't see those documents, so the request gets Paperless's 404.
 
-Regardless of tier it blocks `document_email`, `storage_path_test` (storage path templates can read the text), the file operations that move content between documents (`merge`, `split`, `delete_pages`, `edit_pdf`, `remove_password`, merging as versions), Paperless's built-in AI chat, bulk downloads that are not an explicit list of full-tier documents, creating a share link for a document outside the full tier, reading the `slug` of an existing share link or bundle that serves one, creating or changing share link bundles, OCR templates and zone OCR (Paperless 3.6), and any document action it doesn't know. It also refuses document actions that select documents by filter instead of by ID (`all: true`, `filters` or `excluded_documents` on `document_bulk_edit`, `document_rotate`, `document_reprocess`, `document_bulk_delete`, `workflow_run` and bulk downloads), since it can only check the documents a request names; `document_selection_data` still accepts them, as it returns metadata counts only.
+Regardless of tier it blocks `document_email`, `storage_path_test` (storage path templates can read the text), the file operations that move content between documents (`merge`, `split`, `delete_pages`, `edit_pdf`, `remove_password`, merging as versions), Paperless's built-in AI chat, bulk downloads that are not an explicit list of full-tier documents, creating a share link for a document outside the full tier, reading the `slug` of an existing share link or bundle that serves one, creating or changing share link bundles, OCR templates and zone OCR (Paperless 3.6), and any document action it doesn't know. It also refuses document actions that select documents by filter instead of by ID (`all: true`, `filters` or `excluded_documents` on `document_bulk_edit`, `document_rotate`, `document_reprocess`, `document_bulk_delete`, `workflow_run` and bulk downloads), since it can only check the documents a request names; `document_selection_data` still accepts them, as it returns counts only, but not with a filter on the text.
+
+### Text searches cover the full tier only
+
+A search tells whether a document contains something, and repeated searches that extend a known piece character by character read the text out. So `document_list` with `text`, `query`, `content` or `more_like_id`, and any parameter the filter doesn't know, finds documents of the full tier only. The response then says `"metadata_tier_excluded": true`. The other documents are still found by title (`title`, `title_search`), correspondent, document type, tags, dates, ASN, custom fields and the other metadata filters.
+
+- `query` counts as a text search as a whole, even if it only uses fields such as `tag:` or `created:`.
+- `more_like_id` needs a source document in the full tier.
+- `search_global` finds full-tier documents by text and title, and the others by title only (the words as one phrase).
+- With more than one full tag, a text search can't be combined with several alternative tags (`tags_id_in`), unless they are all full tags or `tags_id_all` has one; search once per tag instead.
+- `search_autocomplete` is refused: it suggests words from the text of all documents.
+- Search hits carry no `score`: Paperless computes it from how many documents contain a word, hidden ones included.
+
+### Only known endpoints pass
+
+The filter forwards only the API endpoints it knows; everything else is refused, also what a later Paperless version adds. With the filter on, these are not available:
+
+- the user profile and API tokens;
+- workflows, triggers and actions, also for reading: an action can mail a document or send it to a web address, and its webhook headers can hold credentials;
+- app configuration and logs (Paperless logs the text a matching rule found);
+- changing mail accounts and rules, users, groups and UI settings (reading them is allowed);
+- setting a storage path template (`path`), which could write document text into file names. A storage path can still be renamed, deleted and assigned.
+
+**Matching rules** (`match`, and any `matching_algorithm` other than `none`) are refused when creating or changing tags, correspondents, document types and storage paths. Paperless compares them with the text of new documents, so the agent could learn from its own tags what a hidden document contains. The create tools default to `none` while the filter is on.
 
 ### The classification is read-only
 
@@ -149,11 +174,11 @@ A blocked request is never sent to Paperless. The tool returns status 403 with a
 
 ### What the filter does not stop
 
-- **Search matches the text.** Full-text search (`document_list` with `query`, `search_global`), `more_like_id` and the `content` filter of `document_list` match the text of metadata-tier documents; only the text itself is removed from the results. Repeated `content` filter queries can confirm a guessed phrase. This is intended: finding the right document is allowed.
-- **Autocomplete returns words from the text.** `search_autocomplete` suggests words from the full-text index of every document the user can see, including words from metadata-tier documents.
+- **The order of text search results** still depends slightly on hidden documents: Paperless ranks by how rare a word is across all of them. Totals such as the character count in `statistics` include them too.
+- **Matching rules that already exist** keep working, and the agent sees the tags they assign. Whoever sets them up decides what those tags say about the text.
 - **Custom field values and notes are not filtered.** Keeping sensitive values out of them (for example out of an AI-written summary) is up to whatever writes them.
 - **Existing share links are listed, without their address.** `share_link_list` and `document_share_links` show that a link exists on a document outside the full tier, but not its `slug` (`slug_hidden` says so).
-- **Workflows, storage paths, mail rules, users, groups and app config are not filtered.** Paperless's own permissions must keep the agent from changing them (see below).
+- **Anything outside this server.** Whoever holds the token can use the Paperless API directly, so Paperless's own permissions should still keep the agent's user from what it doesn't need (see below).
 
 ### Restricted documents in reduced form
 
@@ -164,7 +189,7 @@ A restricted document then shows `id`, `created`, `added`, `deleted_at`, `corres
 - **Read-only.** The agent can't change, delete or download restricted documents, add notes to them, or read their notes, file metadata, history or share links. The exception is the list of writable custom fields, which it can set with `document_custom_fields_modify` (or `document_bulk_edit` `modify_custom_fields`). The agent's user needs change permission on the documents for that.
 - **Searches leave them out.** A list request finds restricted documents only if all its filters and its sort order use what they show: IDs, tags, correspondent, document type, `created`, `added`, and the listed custom fields (plus title filters if titles are shown). With any other parameter, such as a text search, restricted documents are left out of the results and the count, and the response says `"restricted_excluded": true`; otherwise a search for a word would tell whether it is in their text. `search_global` always leaves them out.
 - **Document links.** The agent can't add or remove a document link from another document to a restricted one, because Paperless writes the link into both. Existing links stay, and show the ID.
-- **Unavailable while this is on:** `search_autocomplete` and `document_ai_suggestions` (they draw on the text of all documents), `more_like_id` for a restricted document, the `has_duplicates` filter, `trash_action`, and `document_selection_data` by filter. Duplicates that are restricted are left out of a document's `duplicate_documents`.
+- **Unavailable while this is on:** `document_ai_suggestions` (it can draw on the text of other documents), the `has_duplicates` filter, `trash_action`, and `document_selection_data` by filter. Duplicates that are restricted are left out of a document's `duplicate_documents`.
 - **What remains visible.** Totals in `statistics` and the document counts of tags, correspondents and types include restricted documents. Task and mail records (`task_list`, `processed_mail_list`) can name files or subjects; Paperless decides who sees them, not this filter.
 - The listed custom fields may not be renamed or deleted by the agent.
 
@@ -213,7 +238,7 @@ The MCPB bundle has the same settings in its configuration dialog.
 The filter relies on Paperless permissions for everything it doesn't filter. Set these up by hand **before** pointing the agent at a server with the filter on:
 
 1. The agent's Paperless user is **not** a superuser or staff.
-2. Global permissions: view, add and change on tags, correspondents, document types, custom fields and saved views; view and change on documents; view on workflows, storage paths and mail rules. **No** add, change or delete on workflows, workflow triggers, workflow actions, storage paths, mail rules or mail accounts. **No** permissions on users, groups, app config (`paperless.applicationconfiguration`), the audit log (`auditlog.logentry`) or share links.
+2. Global permissions: view, add and change on tags, correspondents, document types, custom fields and saved views; view and change on documents; view on storage paths and mail rules. **No** add, change or delete on workflows, workflow triggers, workflow actions, storage paths, mail rules or mail accounts. **No** permissions on users, groups, app config (`paperless.applicationconfiguration`), the audit log (`auditlog.logentry`) or share links.
 3. Grant view (and change) on documents per document, for example with workflows that assign them by tier tag. Documents with a restricted tag should never be visible to the user, unless you show them [in reduced form](#restricted-documents-in-reduced-form); then grant view, and change only if you list writable custom fields.
 4. Remove the workflow rights first. A user who can create workflows can make documents unowned with a "remove owners" action, and unowned documents are visible to every user.
 
@@ -425,6 +450,8 @@ Next release:
 - Policy filter: share links can be created only for full-tier documents; a tag or custom field can't be given a configured policy name; OCR templates and zone OCR of paperless-ngx 3.6, and document actions the filter doesn't know, are blocked.
 - Policy filter: optionally shows restricted documents [in reduced form](#restricted-documents-in-reduced-form), with the custom fields you list (`PAPERLESS_MCP_POLICY_RESTRICTED_VISIBLE` and related settings; off by default).
 - Policy filter: the `slug` of an existing share link is hidden unless every document it serves is in the full tier.
+- Policy filter, stricter by default: searches in document text find full-tier documents only, and `search_autocomplete` is refused ([details](#text-searches-cover-the-full-tier-only)); only known endpoints pass, so for example profile, workflow, app config and log tools are refused ([details](#only-known-endpoints-pass)); matching rules and storage path templates can't be set, and the create tools default to `matching_algorithm: none`; the text of a document outside the full tier can't be changed; and a request that limits the returned fields can no longer get text without its tier being checked.
+- Branch images are tagged `branch-<branch>`, so a branch can't replace `latest` or a release image.
 - `serve`: the instructions name the offered tools, tool descriptions say which tools they mention aren't offered, and the audit log also records document IDs sent as a native array.
 - A failed policy lookup at startup names the usual cause, such as a host missing from `PAPERLESS_ALLOWED_HOSTS`.
 - `document_email` sends the latest version's file for a root document id, as `document_download` does; before, it sent the original (oldest) one. `latest_version: false` restores that; a version id still sends that version.

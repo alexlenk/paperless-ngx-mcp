@@ -35,7 +35,7 @@ func registerStoragePathTools(srv *server.MCPServer, client *Client) {
 			mcp.WithDescription("Create a new storage path."),
 			mcp.WithString("name", mcp.Description("Storage path name"), mcp.Required()),
 			mcp.WithString("path", mcp.Description("Path template"), mcp.Required()),
-			withMatchingAlgorithm(", default auto"),
+			withMatchingAlgorithm(client.matchingDefaultDesc()),
 			mcp.WithString("match", mcp.Description("Match pattern")),
 			mcp.WithBoolean("is_insensitive", mcp.Description("Case-insensitive matching")),
 		),
@@ -101,7 +101,7 @@ func handleStoragePathCreate(client *Client) server.ToolHandlerFunc {
 			return errRes, nil
 		}
 
-		body := map[string]any{"name": name, "path": pathTemplate, "matching_algorithm": matchAuto}
+		body := map[string]any{"name": name, "path": pathTemplate, "matching_algorithm": client.defaultMatching()}
 		args := request.GetArguments()
 
 		if v := request.GetString("match", ""); v != "" {

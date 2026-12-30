@@ -247,8 +247,6 @@ func (fp *fakePaperless) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fp.writeJSON(w, http.StatusOK, map[string]any{"total": len(docs), "documents": docs, "tags": []any{}, "correspondents": []any{}})
 	case path == "/api/search/autocomplete/":
 		// Paperless suggests whole words from the text index, lowercased.
-		// That autocomplete can reveal words of metadata-tier documents is a
-		// documented, accepted residual risk (README, "Policy filter").
 		term := strings.ToLower(q.Get("term"))
 		words := []string{}
 		for _, d := range fp.liveDocs() {
@@ -387,12 +385,26 @@ func (fp *fakePaperless) serveDocumentList(w http.ResponseWriter, q url.Values) 
 		}) {
 			continue
 		}
-		if !strings.Contains(strings.ToLower(d.Content), strings.ToLower(q.Get("text"))) ||
-			!strings.Contains(strings.ToLower(d.Title), strings.ToLower(q.Get("title__icontains"))) {
+		hasTag := func(s string) bool {
+			id, _ := strconv.Atoi(s)
+			return slices.Contains(d.Tags, id)
+		}
+		if in := q.Get("tags__id__in"); in != "" && !slices.ContainsFunc(strings.Split(in, ","), hasTag) {
+			continue
+		}
+		if all := q.Get("tags__id__all"); all != "" && slices.ContainsFunc(strings.Split(all, ","), func(s string) bool { return !hasTag(s) }) {
+			continue
+		}
+		content, title := strings.ToLower(d.Content), strings.ToLower(d.Title)
+		if !strings.Contains(content, strings.ToLower(q.Get("text"))) ||
+			!strings.Contains(content, strings.ToLower(q.Get("content__icontains"))) ||
+			!strings.HasPrefix(content, strings.ToLower(q.Get("content__istartswith"))) ||
+			!strings.Contains(title, strings.ToLower(q.Get("title__icontains"))) ||
+			!strings.Contains(title, strings.ToLower(q.Get("title_search"))) {
 			continue
 		}
 		doc := fp.docJSON(d, q.Get("fields"))
-		if q.Get("query") != "" {
+		if q.Get("query") != "" || q.Get("text") != "" || q.Get("title_search") != "" {
 			doc["__search_hit__"] = map[string]any{
 				"score": 1.5, "rank": 1,
 				"highlights":      "…<span>" + d.Content + "</span>…",
@@ -735,7 +747,8 @@ func TestPolicyResponseFilterGetAndPatch(t *testing.T) {
 func TestPolicyResponseFilterSearchHits(t *testing.T) {
 	fp := newFakePaperless(t)
 	c := fp.policyClient(t)
-	status, data := send(t, c, "GET", "/api/documents/?query=tax", nil, "")
+	// title_search looks at titles only, so it finds every tier.
+	status, data := send(t, c, "GET", "/api/documents/?title_search=tax", nil, "")
 	if status != http.StatusOK {
 		t.Fatalf("status %d: %s", status, data)
 	}
@@ -747,14 +760,23 @@ func TestPolicyResponseFilterSearchHits(t *testing.T) {
 	if _, has := hit["highlights"]; has {
 		t.Errorf("metadata hit kept highlights: %v", hit)
 	}
-	for _, key := range []string{"score", "rank", "note_highlights"} {
+	for _, key := range []string{"rank", "note_highlights"} {
 		if _, has := hit[key]; !has {
 			t.Errorf("metadata hit lost %s: %v", key, hit)
 		}
 	}
-	full := docs[docFull]["__search_hit__"].(map[string]any)
+
+	_, data = send(t, c, "GET", "/api/documents/?query=bill", nil, "")
+	full := docsByID(t, decodeBody(t, data))[docFull]["__search_hit__"].(map[string]any)
 	if !strings.Contains(full["highlights"].(string), publicMarker) {
 		t.Errorf("full hit lost highlights: %v", full)
+	}
+	// The score depends on how many documents contain the word, hidden ones too.
+	if _, has := hit["score"]; has {
+		t.Errorf("metadata hit kept its score: %v", hit)
+	}
+	if _, has := full["score"]; has {
+		t.Errorf("full hit kept its score: %v", full)
 	}
 }
 
@@ -787,12 +809,21 @@ func TestPolicyResponseFilterFieldsWithoutTags(t *testing.T) {
 	if !fp.received("GET", "/api/documents/") {
 		t.Error("request did not reach Paperless")
 	}
-	// The tags came from a batch lookup.
-	fp.mu.Lock()
-	lookedUp := slices.ContainsFunc(fp.log, func(e string) bool { return strings.Contains(e, "id__in=") })
-	fp.mu.Unlock()
-	if !lookedUp {
-		t.Error("no batch tag lookup for documents without tags")
+	// The filter asked for the tags.
+	if sent := fp.requests(t, "/api/documents/"); len(sent) != 1 || sent[0].Get("fields") != "id,title,content,tags" {
+		t.Errorf("requests %v, want one with the tags added to fields", sent)
+	}
+
+	// Documents without tags in the response are looked up in a batch.
+	fp.gets = map[string]any{"/api/trash/": paginatedResponse([]any{
+		map[string]any{"id": docFull, "content": publicMarker}, map[string]any{"id": docMetadata, "content": secretMarker}}, 2)}
+	fp.resetLog()
+	_, data = send(t, c, "GET", "/api/trash/", nil, "")
+	if bytes.Contains(data, []byte(secretMarker)) || !bytes.Contains(data, []byte(publicMarker)) {
+		t.Errorf("documents without tags: %s", data)
+	}
+	if sent := fp.requests(t, "/api/documents/"); len(sent) != 1 || sent[0].Get("id__in") != "1,2" {
+		t.Errorf("lookups %v, want one batch lookup", sent)
 	}
 
 	status, data = send(t, c, "GET", "/api/documents/2/?fields=id,content", nil, "")
@@ -1425,6 +1456,7 @@ func extraLeakCalls(doc int) []leakCall {
 		{"document_list", map[string]any{"more_like_id": doc, "full_content": true}},
 		{"document_list", map[string]any{"content": "assessment", "content_snippet_bytes": 0}},
 		{"search_global", map[string]any{"query": "tax", "full_content": true}},
+		{"search_global", map[string]any{"query": "bill", "full_content": true}},
 		{"search_autocomplete", map[string]any{"term": "secret"}},
 		{"search_autocomplete", map[string]any{"term": "7f"}},
 		{"document_download", map[string]any{"ids": ids, "content": true}},

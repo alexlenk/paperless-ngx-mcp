@@ -17,6 +17,35 @@ import (
 // document types and storage paths take it; workflow triggers don't.
 const matchAuto = 6
 
+// autoMatching reports whether new objects are matched automatically. Some
+// callers only list the tools and have no client.
+func (c *Client) autoMatching() bool { return c == nil || !c.noAutoMatching }
+
+// defaultMatching returns the matching algorithm of a new object.
+func (c *Client) defaultMatching() int {
+	if !c.autoMatching() {
+		return 0 // MATCH_NONE
+	}
+	return matchAuto
+}
+
+// matchingDefaultDesc is the suffix for the create tools' matching_algorithm
+// description.
+func (c *Client) matchingDefaultDesc() string {
+	if !c.autoMatching() {
+		return ", default none; the policy filter refuses the others"
+	}
+	return ", default auto"
+}
+
+// tagMatchingHint is tag_create's advice on matching.
+func (c *Client) tagMatchingHint() string {
+	if !c.autoMatching() {
+		return "Matching rules are refused by the policy filter, so paperless-ngx doesn't add the tag to documents by itself."
+	}
+	return "For a one-off or working tag pass matching_algorithm: none: with the default, auto, paperless-ngx learns from the tagged documents and may later add the tag to new ones by itself."
+}
+
 // matchingAlgorithmNames maps each accepted matching_algorithm name to its
 // number for the tag, correspondent, document type and storage path tools:
 // the workflow names and aliases from schema/workflow.cue plus auto. It is a
