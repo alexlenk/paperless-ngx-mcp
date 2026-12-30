@@ -2,6 +2,8 @@
 
 MCP server for [Paperless-ngx](https://docs.paperless-ngx.com/) document management. Enables AI agents (Claude Code, CoWork) to search, browse, and manage documents and metadata in a Paperless-ngx instance.
 
+> **Note:** This is an independently maintained fork. The original project, [freeformz/paperless-ngx-mcp](https://github.com/freeformz/paperless-ngx-mcp), was [archived on 2026-12-29](https://github.com/freeformz/paperless-ngx-mcp/issues/101) and gets no more fixes or releases. Please report problems with this fork [here](https://github.com/alexlenk/paperless-ngx-mcp/issues).
+
 ## Features
 
 - **100+ MCP tools** covering the full Paperless-ngx REST API v10
@@ -65,7 +67,7 @@ cd paperless-ngx-mcp
 make install   # installs to ~/.local/bin; set INSTALL_DIR to change
 ```
 
-This is a fork of [freeformz/paperless-ngx-mcp](https://github.com/freeformz/paperless-ngx-mcp) that adds the [policy filter](#policy-filter). Its Go module path is still `github.com/freeformz/paperless-ngx-mcp`.
+This is a fork of [freeformz/paperless-ngx-mcp](https://github.com/freeformz/paperless-ngx-mcp) that adds the [policy filter](#policy-filter) and the [HTTP mode](#http-mode-serve). It is based on the last upstream release, v0.9.3. Its Go module path is still `github.com/freeformz/paperless-ngx-mcp`.
 
 ## Configuration
 

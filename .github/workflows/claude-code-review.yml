@@ -12,12 +12,14 @@ on:
 jobs:
   claude-review:
     # - pull_request: only branches in this repository (fork runs would fail
-    #   without secrets).
+    #   without secrets), and not Dependabot's, which get no repository
+    #   secrets either.
     # - issue_comment: only on pull requests, only for comments starting with
     #   /claude-review, and only from users with write access.
     if: |
       (github.event_name == 'pull_request' &&
-        github.event.pull_request.head.repo.full_name == github.repository) ||
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.event.pull_request.user.login != 'dependabot[bot]') ||
       (github.event_name == 'issue_comment' &&
         github.event.issue.pull_request &&
         startsWith(github.event.comment.body, '/claude-review') &&
